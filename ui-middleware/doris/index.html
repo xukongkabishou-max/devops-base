@@ -1,0 +1,638 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="在一张长图中理解 Doris 的请求、分片副本、宿主机、容器和内存。">
+  <title>Apache Doris · 从请求到物理节点</title>
+  <style>
+:root {
+  color-scheme: dark;
+  --bg: #101921;
+  --paper: #14212b;
+  --ink: #edf4f7;
+  --muted: #abbfca;
+  --line: #3c5362;
+  --soft-line: #314654;
+  --blue: #8dc9ff;
+  --blue-bg: #192f41;
+  --green: #8ce5c0;
+  --green-bg: #1a3936;
+  --amber: #f4c87f;
+  --amber-bg: #3a3023;
+  --mono: "Cascadia Mono", Consolas, monospace;
+  --sans: Inter, "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.55 var(--sans); }
+h1, h2, h3, h4, h5, p, ul, ol, figure, dl, dd { margin: 0; }
+code { font-family: var(--mono); font-size: .92em; overflow-wrap: anywhere; }
+a { color: var(--blue); text-underline-offset: .25em; }
+a:focus-visible { outline: 2px solid var(--green); outline-offset: 4px; }
+.shell { width: min(1380px, calc(100% - 64px)); margin-inline: auto; }
+.page-head { padding: 40px 0 24px; }
+.eyebrow { color: var(--green); font-size: .72rem; font-weight: 700; letter-spacing: .12em; }
+h1 { margin: 4px 0 8px; font-size: clamp(2.1rem, 4.4vw, 3.75rem); line-height: 1.15; letter-spacing: -.045em; }
+.page-head > p:not(.eyebrow) { color: var(--muted); }
+.scope { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; margin-top: 10px; color: var(--muted); font-size: .77rem; }
+.scope i { display: inline-block; width: 3px; height: 3px; margin: 0 4px 2px; border-radius: 50%; background: currentColor; }
+
+.blueprint { border: 1px solid var(--line); border-radius: 14px; background-color: var(--paper); background-image: radial-gradient(#4b657642 1px, transparent 1px); background-size: 19px 19px; }
+.map-caption, .cluster-head, .level-head, .group-label, .pod-name, .process-title, .host-kicker { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 10px; }
+.map-caption { align-items: center; padding: 11px 18px; border-bottom: 1px solid var(--line); background: #1b2934; border-radius: 13px 13px 0 0; }
+.map-caption > div { display: flex; flex-wrap: wrap; gap: 5px 13px; }
+.legend { display: inline-flex; align-items: center; gap: 5px; font-size: .75rem; }
+.legend::before { content: ""; width: 12px; height: 2px; background: currentColor; }
+.control-term::before { background: transparent; border-top: 2px dashed currentColor; }
+.read-term { color: var(--blue); }
+.write-term { color: var(--green); }
+.control-term { color: var(--amber); }
+
+.flow-level, .routing { padding: 11px 14px; border: 1px solid var(--line); border-radius: 8px; background: #172630; }
+h2 { font-size: 1.18rem; line-height: 1.4; letter-spacing: -.02em; }
+.level-head > span, .cluster-head > span { color: var(--muted); font-size: .76rem; }
+
+
+.cluster { margin: 0 16px 16px; padding: 12px; border: 1px solid #617786; border-radius: 10px; background: #192732; }
+.cluster-head { margin: 0 0 10px; }
+.cluster-head p { color: var(--muted); font-size: .79rem; }
+.hosts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.host { min-width: 0; padding: 8px; border: 1px solid #576e7c; border-radius: 8px; background: #101d26; }
+.host-head { padding: 3px 4px 9px; }
+.host-kicker, .host-head p { color: var(--muted); font-size: .73rem; }
+.host-kicker span:first-child { color: var(--amber); font-weight: 700; }
+.host h3 { font-size: 1.2rem; }
+.capacity { margin-top: 6px; }
+.capacity > div:first-child { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 6px; color: var(--muted); font-size: .72rem; }
+.capacity b { color: var(--ink); }
+.capacity small { color: var(--amber); }
+.bar { height: 5px; margin-top: 3px; background: #2c414f; border-radius: 3px; }
+.bar::before { content: ""; display: block; width: var(--share); height: 100%; border-radius: inherit; background: var(--amber); }
+
+.pod-group, .disk { padding: 6px; border: 1px solid; border-radius: 6px; }
+.fe-group { color: var(--blue); border-color: #4a7090; background: #162a39; }
+.be-group { color: var(--green); border-color: #4d7b70; background: #162e2d; }
+.group-label { margin: 0 2px 5px; font-size: .76rem; }
+.group-label > span, .pod-name > span, .process-title > span { color: var(--muted); font-size: .7rem; }
+.pod { padding: 6px; border: 1px solid currentColor; border-radius: 5px; background: #15232d; }
+.pod-name { margin: 0 0 3px; }
+.pod-name h4, .peers b { font: 700 .88rem var(--mono); }
+.caps { display: flex; flex-wrap: wrap; gap: 0 10px; color: var(--muted); font-size: .69rem; }
+.caps b { color: var(--ink); white-space: nowrap; }
+.process { margin-top: 5px; padding: 6px; border: 1px solid var(--soft-line); border-radius: 4px; background: #101b24; }
+.process-title { margin: 0 0 4px; color: var(--ink); font-size: .78rem; }
+.layers > div { padding: 4px 0; border-top: 1px solid var(--soft-line); }
+.layers dt, .tracking h5 { color: var(--ink); font-size: .75rem; font-weight: 700; }
+.layers dd, .tracking span { color: var(--muted); font-size: .73rem; }
+.term { font-weight: 700; }
+.tracking { margin-top: 3px; padding: 5px; border: 1px dashed #5b9785; }
+.tracking > div { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; margin-top: 3px; }
+.tracking p { display: grid; align-content: start; font-size: .72rem; }
+.tracking p + p { padding-inline-start: 5px; border-inline-start: 1px solid #416659; }
+.peers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; margin-top: 5px; padding: 0; list-style: none; }
+.peers li { min-width: 0; padding: 5px; border: 1px solid var(--soft-line); border-radius: 4px; background: #15232d; }
+.peers li > div:first-child { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 4px; }
+.peers li > div:first-child span { color: var(--muted); font-size: .68rem; }
+.peers .caps { gap: 0 4px; font-size: .64rem; }
+.peers b { font-size: .73rem; }
+.peers .caps b { font: inherit; font-weight: 700; }
+
+.host-link { display: flex; justify-content: center; flex-wrap: wrap; gap: 0 9px; padding: 4px 0; color: var(--amber); text-align: center; font-size: .69rem; }
+.host-link.io span:first-child { color: var(--green); }
+.host-link.io span:last-child { color: var(--blue); }
+.disk { color: var(--amber); border-color: #7e6a4f; background: #292722; }
+.disk-meta, .disk-be { display: grid; gap: 2px; padding: 4px 6px; border-top: 1px solid #4c483b; font-size: .73rem; }
+.disk-meta span, .disk-be > span, .segment span, .segment code { color: var(--muted); }
+.rowsets { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+.rowsets span { padding: 0 4px; border: 1px solid #7e6a4f; border-radius: 3px; font: .68rem/1.5 var(--mono); }
+.segment { display: grid; gap: 0; margin: 1px 0 1px 9px; padding-inline-start: 6px; border-inline-start: 1px solid #886a42; }
+
+.cluster-foot { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 14px; padding: 8px 1px 1px; }
+.cluster-foot p { display: grid; gap: 2px; color: var(--muted); font-size: .75rem; }
+.cluster-foot b { color: var(--ink); }
+.sources { display: flex; flex-wrap: wrap; gap: 4px 13px; padding: 12px 0 24px; color: var(--muted); font-size: .75rem; }
+
+@media (min-width: 841px) {
+  .host { display: grid; grid-template-rows: subgrid; grid-row: span 6; gap: 0; }
+  .host-inner { display: contents; }
+}
+
+@media (max-width: 1020px) {
+  .shell { width: calc(100% - 32px); }
+  .caps { gap: 0 6px; }
+  .peers .caps { flex-direction: column; }
+}
+
+@media (max-width: 840px) {
+  .hosts { grid-template-columns: minmax(0, 1fr); }
+  .host { padding: 10px; }
+  .host-inner { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 5px; align-items: stretch; }
+  .host-link:not(.io) { flex-direction: column; justify-content: center; max-width: 74px; }
+  .host-link.io, .disk { grid-column: 1 / -1; }
+  .peers .caps { flex-direction: row; }
+}
+
+@media (max-width: 540px) {
+  .shell { width: calc(100% - 20px); }
+  .page-head { padding: 20px 0 14px; }
+  .map-caption { padding: 7px 8px; }
+  .cluster { margin-inline: 8px; padding: 7px; }
+  .host-inner { display: block; }
+  .host-link:not(.io) { flex-direction: row; max-width: unset; }
+  .cluster-foot { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media print {
+  :root { color-scheme: light; }
+  body, .blueprint, .host, .process, .disk, .map-caption, .pod, .cluster { color: #101921; background: white; }
+  * { print-color-adjust: exact; }
+  .shell { width: 100%; }
+}
+
+
+.overview {
+  display: grid;
+  grid-template-columns: minmax(0, .8fr) minmax(0, .8fr) minmax(0, 1fr) minmax(0, 2.2fr);
+  gap: 18px;
+  width: min(100% - 32px, 870px);
+  margin: 13px auto 0;
+  padding: 0;
+  list-style: none;
+}
+.overview li { position: relative; display: grid; align-content: start; min-width: 0; padding: 4px 8px; border-block-start: 2px solid #597588; background: #1a2c38; font-size: .81rem; }
+.overview li:not(:last-child)::after { content: "→"; position: absolute; left: 100%; top: 11px; width: 18px; color: var(--muted); text-align: center; }
+.overview li:nth-child(2) { border-color: var(--blue); }
+.overview li:nth-child(3) { border-color: var(--amber); }
+.overview li:last-child { border-color: var(--green); }
+.overview span { color: var(--muted); font-size: .72rem; }
+.overview-hosts div { display: flex; flex-wrap: wrap; gap: 1px 7px; }
+.term { white-space: nowrap; }
+@media (max-width: 540px) {
+  .overview { gap: 10px; width: calc(100% - 16px); }
+  .overview li { padding: 3px; font-size: .72rem; }
+  .overview li:not(:last-child)::after { width: 10px; }
+  .overview span { font-size: .66rem; }
+}
+@media print {
+  :root {
+    --ink: #101921;
+    --muted: #344b57;
+    --blue: #144779;
+    --blue-bg: #ebf4ff;
+    --green: #145947;
+    --green-bg: #e8f6f1;
+    --amber: #795019;
+    --amber-bg: #fcf4e8;
+  }
+  .fe-group, .be-group, .overview li, .peers li { background: #f3f6f8; }
+}
+
+
+
+
+.traffic-role { display: grid; gap: 1px; margin: 5px 0 6px; padding: 4px 6px; border-inline-start: 2px solid #688492; background: #1d303b; font-size: .74rem; }
+.traffic-role span, .peer-role { color: var(--muted); }
+.peer-role { margin-block: 2px; font-size: .67rem; }
+@media print { .traffic-role { background: #f3f6f8; } }
+
+
+.overview-hosts a { color: var(--green); font-size: .72rem; }
+.pod:has(:target) { outline: 2px solid currentColor; outline-offset: 3px; }
+.pod-name h4 { scroll-margin-top: 20px; }
+
+:root {
+  --cluster-outline: #bbabff;
+  --host-outline: #f4c87f;
+  --fe-outline: #86c9ff;
+  --be-outline: #7fe2b4;
+  --disk-outline: #c4ac84;
+}
+
+.lanes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 18px;
+  margin: 20px 16px 0;
+}
+.lane {
+  --route: var(--blue);
+  --route-bg: var(--blue-bg);
+  display: grid;
+  grid-template-rows: subgrid;
+  grid-row: span 7;
+  gap: 26px;
+  min-width: 0;
+}
+.write-lane { --route: var(--green); --route-bg: var(--green-bg); }
+.lane-head, .step {
+  position: relative;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--soft-line);
+  border-inline-start: 3px solid var(--route);
+  border-radius: 7px;
+  background: var(--route-bg);
+}
+.lane-head::after, .step:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  inset: 100% auto auto 19px;
+  width: 12px;
+  height: 26px;
+  background: linear-gradient(var(--route), var(--route)) center top / 2px 17px no-repeat;
+}
+.lane-head::before, .step:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  top: calc(100% + 15px);
+  left: 21px;
+  width: 8px;
+  height: 8px;
+  border: solid var(--route);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+.lane-head h2, .step a { color: var(--route); }
+.lane-head p, .step p { color: var(--muted); font-size: .86rem; }
+.step h3 { margin-bottom: 5px; font-size: .97rem; }
+.step p + p { margin-top: 6px; }
+.step > a { display: inline-block; margin-top: 7px; font-size: .8rem; }
+.step pre { margin: 6px 0; padding: 7px 9px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--paper); border-radius: 4px; font: .86rem/1.5 var(--mono); }
+.mem-note { margin-top: 7px; padding: 5px 8px; border-inline-start: 2px solid var(--route, var(--amber)); background: var(--paper); color: var(--muted); font-size: .8rem; }
+.mem-note b { color: var(--ink); }
+.mini-path { display: grid; gap: 2px; margin: 6px 0; padding-inline-start: 10px; border-inline-start: 1px solid var(--route); font-size: .79rem; }
+.mini-path > * + *::before { content: "↳ "; color: var(--route); }
+.route-tree { margin-block: 7px; }
+.route-tree > div { padding: 4px 0 4px 9px; border-inline-start: 2px solid var(--green); }
+.route-tree dt { font-size: .82rem; font-weight: 700; }
+.route-tree dd { color: var(--muted); font-size: .8rem; }
+.replica-branches { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; margin-block: 8px; }
+.replica-branches > div { display: grid; gap: 3px; min-width: 0; padding: 5px; border: 1px solid var(--soft-line); border-block-start-color: var(--green); background: var(--paper); font-size: .76rem; }
+.replica-branches span { color: var(--muted); }
+.catalog { margin: 18px 16px 0; padding: 12px 14px; border: 1px solid #886a42; border-radius: 7px; background: #292722; }
+.catalog > p, .catalog-sync p { color: var(--muted); font-size: .82rem; }
+.catalog-sync { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-block: 7px; }
+.catalog-sync > div { padding: 6px 8px; border-inline-start: 2px solid var(--amber); background: var(--paper); }
+.catalog-sync strong { font-size: .85rem; }
+.topology-link { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin: 10px 16px; text-align: center; font-size: .8rem; font-weight: 650; }
+.frame-legend { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-block: 6px 9px; color: var(--muted); font-size: .78rem; }
+.frame-legend span { padding: 1px 6px; border: 1px solid var(--frame); border-radius: 4px; color: var(--frame); }
+.k8s-frame { --frame: var(--cluster-outline); }
+.host-frame { --frame: var(--host-outline); }
+.fe-frame { --frame: var(--fe-outline); }
+.be-frame { --frame: var(--be-outline); }
+.disk-frame { --frame: var(--disk-outline); }
+
+.cluster { border: 3px solid var(--cluster-outline); padding: 12px; }
+.cluster-head h2 { color: var(--cluster-outline); }
+.host { border: 2px solid var(--host-outline); }
+.host h3 { color: var(--host-outline); }
+.fe-group, .be-group { border-width: 2px; }
+.fe-group, .fe-pod, .fe-group .peers li { border-color: var(--fe-outline); }
+.be-group, .be-pod, .be-group .peers li { border-color: var(--be-outline); }
+.disk { border: 1px solid var(--disk-outline); }
+.disk:target, .peers li:target { outline: 2px solid currentColor; outline-offset: 2px; }
+.disk, .catalog, .peers li { scroll-margin-top: 18px; }
+.memory-foot { grid-column: 1 / -1; }
+
+@media (max-width: 680px) {
+  .lanes { grid-template-columns: minmax(0, 1fr); row-gap: 18px; }
+  .lane { grid-row: auto; grid-template-rows: none; }
+  .catalog-sync { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 540px) {
+  .lanes, .catalog, .topology-link { margin-inline: 8px; }
+  .lane-head, .step { padding: 9px 10px; }
+}
+@media print {
+  .catalog { background: #fff; }
+  .step, .catalog, .host { break-inside: avoid; }
+  :root { --paper: #f0f4f6; --cluster-outline: #503992; --host-outline: #875710; --fe-outline: #255d85; --be-outline: #256148; --disk-outline: #745936; }
+}
+
+.lane-order { margin: 16px 16px 0; color: var(--muted); font-size: .81rem; text-align: center; }
+.lanes { margin-top: 8px; }
+.replica-branches { position: relative; margin-top: 23px; }
+.replica-branches::before { content: ""; position: absolute; bottom: calc(100% + 6px); left: 17%; right: 17%; border-top: 1px solid var(--green); }
+.replica-branches > div { position: relative; }
+.replica-branches > div::before { content: "↓"; position: absolute; bottom: calc(100% - 2px); left: 50%; transform: translateX(-50%); color: var(--green); line-height: 1; }
+.replica-branches > div:nth-child(2)::after { content: ""; position: absolute; bottom: calc(100% + 7px); left: 50%; height: 10px; border-left: 1px solid var(--green); }
+@media (max-width: 680px) {
+  .write-lane { grid-row: 1; }
+  .read-lane { grid-row: 2; }
+}
+@media (min-width: 681px) {
+  .read-lane { grid-column: 1; grid-row: 1 / span 7; }
+  .write-lane { grid-column: 2; grid-row: 1 / span 7; }
+}
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="page-head">
+      <p class="eyebrow">APACHE DORIS / 存算一体</p>
+      <h1>从请求到物理节点</h1>
+      <p>跟着 <code>orders</code> 的一批写入和一次查询，看 FE 怎么规划、BE 怎么分配内存，以及数据最后存在哪台机器上。</p>
+      <div class="scope"><span>三节点部署示例 · 资源规格沿用天启</span><span>9 FE <i></i> 9 BE <i></i> 3 份示例副本</span></div>
+    </header>
+
+    <figure class="blueprint" aria-labelledby="diagram-title">
+      <figcaption id="diagram-title" class="map-caption"><strong>请求、数据与内存总图</strong><div><span class="legend read-term">查询</span><span class="legend write-term">导入</span><span class="legend control-term">元数据与调度</span></div></figcaption>
+
+      <ol class="overview" aria-label="全链路总览">
+        <li><b>客户端</b><span>SQL · 导入</span></li>
+        <li><b>FE</b><span><a href="#fe-1">fe-1</a> 规划查询 · <a href="#fe-0">fe-0</a> 协调事务</span></li>
+        <li><b>Tablet T-03</b><span>分区 · 分桶</span></li>
+        <li class="overview-hosts"><b>BE 副本 → 本地盘</b><div><a href="#be-0">A · be-0</a><a href="#be-3">B · be-3</a><a href="#be-6">C · be-6</a></div></li>
+      </ol>
+
+      <p class="lane-order">本例先导入订单并发布 v42，再发起查询。</p>
+      <div class="lanes">
+        <section class="lane write-lane" aria-labelledby="write-title">
+          <header class="lane-head"><h2 id="write-title">写入链路</h2><p>导入同一批订单，让 <code>T-03</code> 的 v42 可见</p></header>
+          <article class="step">
+            <h3>客户端 → FE Service → 协调 BE <a href="#be-3">be-3</a></h3>
+            <pre><code>PUT /api/sales/orders/_stream_load</code></pre>
+            <p>客户端向 FE 的 <code>8030</code> 端口提交 Stream Load。FE 返回重定向，客户端把订单数据发给 B 主机上的 <code>be-3</code>。</p>
+          </article>
+          <article class="step">
+            <h3><a href="#be-3">be-3</a> → Master <a href="#fe-0">fe-0</a> → 导入计划</h3>
+            <p><code>be-3</code> 向 Master 申请事务和导入计划。<code>fe-0</code> 根据 Catalog 提供目标表的列定义、分区和分桶规则，以及副本位置。<code>be-3</code> 据此解析和分发行数据。</p>
+            <p class="mem-note"><b>FE Java 堆</b> 导入计划和事务对象占用内存。示例中 <code>fe-0</code> Java 堆已用 6.0 → 6.6 GiB，GC 后为 6.1 GiB。</p>
+            <a href="#catalog">查看 fe-0 怎样同步元数据</a>
+          </article>
+          <article class="step">
+            <h3><a href="#be-3">be-3</a> 算出这条订单应该写到哪里</h3>
+            <p><code>create_time = 2026-11-10</code> · <code>order_id = 10001</code></p>
+            <dl class="route-tree">
+              <div><dt>Table · <code>internal.sales.orders</code></dt><dd>确定行写入哪张表，按这张表的列定义解析。</dd></div>
+              <div><dt>Partition · <code>p202611</code></dt><dd>日期落在 11 月，写入该月的分区。查询同一个月也能直接跳过其他月份。</dd></div>
+              <div><dt>Bucket · <code>HASH(order_id)</code></dt><dd>按订单号计算分桶，在 11 月的 8 个桶里挑一个。此例假定落入第 3 桶，借分桶把同月数据摊给多个 Tablet。</dd></div>
+              <div><dt>Tablet · <code>T-03</code></dt><dd>在基础索引中找到第 3 桶对应的分片，再查它的副本位置，得到真正接收行的 BE。</dd></div>
+            </dl>
+            <p class="mem-note"><b>范围</b> 8 桶和 8 个 Tablet 是这个分区、这个索引的数量。每 Tablet 三副本，共 24 份，图中继续追踪 <code>T-03</code> 的 3 份。</p>
+          </article>
+          <article class="step">
+            <h3><a href="#be-3">be-3</a> 分发 T-03 的行</h3>
+            <div class="replica-branches" aria-label="写入分发到三个副本">
+              <div><a href="#be-0">A · be-0</a><span>Replica A · MemTable</span><a href="#disk-a">↓ A 本地卷</a></div>
+              <div><a href="#be-3">B · be-3</a><span>Replica B · MemTable</span><a href="#disk-b">↓ B 本地卷</a></div>
+              <div><a href="#be-6">C · be-6</a><span>Replica C · MemTable</span><a href="#disk-c">↓ C 本地卷</a></div>
+            </div>
+            <p>各副本先在内存里积累 MemTable，再把数据写成 Segment 文件，归入这批导入的 Rowset。</p>
+            <p class="mem-note"><b>BE 原生堆</b> 写入时 Load 内存上升。示例中 <code>be-0</code> 的 Load 跟踪值为 0.2 → 2.2 GiB，刷盘后为 0.3 GiB。分配器可以保留已释放的空间供复用，所以 RSS 可能晚些回落。</p>
+          </article>
+          <article class="step">
+            <h3>BE 回报写入 → <a href="#fe-0">fe-0</a> 提交并协调发布</h3>
+            <p>默认三副本配置下，每个目标 Tablet 至少两份写入成功才满足多数派条件。事务提交后进入版本发布阶段，<code>v42</code> 可见时，新查询才能读到这一批数据。</p>
+          </article>
+          <article class="step">
+            <h3><a href="#be-3">be-3</a> → 客户端 · 返回导入结果</h3>
+            <p>协调 BE 返回导入状态。之后各副本可在后台做 Compaction，把多个小 Rowset 合并成更少的文件，消耗额外的内存与磁盘 I/O。</p>
+          </article>
+        </section>
+
+        <section class="lane read-lane" aria-labelledby="read-title">
+          <header class="lane-head"><h2 id="read-title">查询链路</h2><p>v42 可见后，查询 11 月各城市的订单金额</p></header>
+          <article class="step">
+            <h3>客户端 → FE Service → <a href="#fe-1">fe-1</a></h3>
+            <pre><code>SELECT city, SUM(price) FROM orders
+WHERE create_time &gt;= '2026-11-01'
+  AND create_time &lt; '2026-12-01'
+GROUP BY city</code></pre>
+            <p>应用通过 MySQL 协议连接 FE 的 <code>9030</code> 端口。本次连接落到 B 主机上的 <code>fe-1</code>。</p>
+          </article>
+          <article class="step">
+            <h3><a href="#fe-1">fe-1</a> 读本地 Catalog，确定读哪些分片</h3>
+            <p>日期范围只和 <code>p202611</code> 重叠，因此跳过其他月份。SQL 没有限定 <code>order_id</code>，所以仍需扫描 11 月的 8 个桶。</p>
+            <p>FE 根据副本位置、可见版本和节点状态，为每个 Tablet 挑选可读副本。图中 <code>T-03</code> 选中 A 主机的 <a href="#be-0">be-0</a>，该 Tablet 的数据只计一次。</p>
+            <p class="mem-note"><b>FE Java 堆</b> 保留 SQL 执行计划、扫描范围和协调状态。</p>
+            <a href="#catalog">查看 fe-1 怎样拿到 Catalog</a>
+          </article>
+          <article class="step">
+            <h3><a href="#fe-1">fe-1</a> 把查询计划拆成 Fragment</h3>
+            <p><strong>Fragment 是分布式执行计划的一段</strong>，包含 BE 要执行的算子，例如扫描、过滤和局部聚合。同一 Fragment 可以在多台 BE 上运行，每台运行的那一份叫 <strong>Fragment Instance</strong>，各自处理被分配的数据。</p>
+            <div class="mini-path"><span>扫描 / 局部聚合 Fragment</span><span>Exchange · 传输各城市的部分金额</span><span>最终聚合 Fragment · be-4</span></div>
+            <p><code>fe-1</code> 把 <code>T-03</code> 的扫描范围交给 <a href="#be-0">be-0</a>。其他 Tablet 由计划指定的 BE 并行扫描。</p>
+          </article>
+          <article class="step">
+            <h3><a href="#be-0">be-0</a> 从本地盘读取列页</h3>
+            <div class="mini-path"><a href="#disk-a">A 主机本地卷</a><span>Replica A · Rowset v41 / v42</span><span>Segment → 所需列页</span><span>解压到 BE 内存</span></div>
+            <p>BE 按查询可见版本打开相应 Rowset，再从 Segment 读取日期、城市和金额等所需列。解压后的列页组成内存里的向量批次，供扫描算子处理。</p>
+            <p class="mem-note"><b>BE 原生堆</b> 扫描缓冲、向量批次和局部聚合状态占用 Query 内存。</p>
+          </article>
+          <article class="step">
+            <h3>扫描 BE → Exchange → 汇总 BE <a href="#be-4">be-4</a></h3>
+            <p>扫描 BE 先对各自数据做局部求和，再把中间结果发给执行最终聚合的 <code>be-4</code>。同一城市可能出现在多个 Tablet，最终聚合把这些部分金额相加。</p>
+            <p class="mem-note"><b>BE 原生堆</b> 聚合哈希表和 Exchange 缓冲随处理量变化。</p>
+          </article>
+          <article class="step">
+            <h3><a href="#be-4">be-4</a> → <a href="#fe-1">fe-1</a> → 客户端</h3>
+            <p><code>fe-1</code> 从结果 Fragment 取回结果并通过 MySQL 连接返回。任务结束后，BE 的临时执行内存释放或交回分配器复用。</p>
+          </article>
+        </section>
+      </div>
+
+      <section class="catalog" id="catalog" aria-labelledby="catalog-title">
+        <header class="level-head"><h2 id="catalog-title">FE Catalog 如何在 9 个 FE 之间同步</h2><span>各 FE 都维护一份本地 Catalog</span></header>
+        <p>每份 Catalog 都有库表结构、分区、Tablet 与副本位置。下面以一次分区变更为例，区分谁写日志、谁回放，以及谁能选主。</p>
+        <div class="catalog-sync">
+          <div><strong><a href="#fe-0">fe-0</a> · Master</strong><p>处理分区变更，写入 BDB JE 元数据日志，并更新自己的 Catalog。它是投票成员。</p></div>
+          <div><strong><a href="#fe-1">fe-1</a> / <a href="#fe-2">fe-2</a> · Follower</strong><p>复制并回放日志，更新本地 Catalog。本次 <code>fe-1</code> 用这份 Catalog 规划查询。两者都是投票成员，Master 故障后可参与选出新的 Master。</p></div>
+          <div><strong>fe-3 / fe-4 / fe-5 / fe-6 / fe-7 / fe-8 · Observer</strong><p>复制并回放日志，维护本地 Catalog，也能接收查询。它们没有选主投票权。</p></div>
+        </div>
+        <p class="mem-note"><b>多数确认</b> 元数据变更由投票成员 <code>fe-0 / fe-1 / fe-2</code> 中的多数确认。当前 Master 是 <code>fe-0</code>，角色可随选主变化。</p>
+      </section>
+      <div class="topology-link"><a href="#cluster-title" class="read-term">↓ 查询落到哪些节点</a><a href="#cluster-title" class="write-term">↓ 写入落到哪些节点</a></div>
+
+
+      <section class="cluster" aria-labelledby="cluster-title">
+        <header class="cluster-head"><div><h2 id="cluster-title">Kubernetes 集群 · 三台宿主机</h2><p>本地数据量按全部示例表的副本统计。<code>T-03</code> 在三台机器各有一份，当放置规则允许时，其他 Tablet 的副本可以集中在同一台机器的不同 BE 上。FE 可跨宿主机下发任务。图中只追踪 <code>T-03</code>，月度查询的其他 Tablet 仍会分布到其他 BE。</p></div><span>Operator 管理 FE / BE 工作负载</span></header>
+        <div class="frame-legend" aria-label="边框颜色图例"><span class="k8s-frame">Kubernetes 集群</span><span class="host-frame">物理宿主机</span><span class="fe-frame">FE Pod</span><span class="be-frame">BE Pod</span><span class="disk-frame">本地卷</span></div>
+        <div class="hosts">
+  <article class="host" aria-labelledby="host-A">
+    <header class="host-head">
+      <div class="host-kicker"><span>物理节点 01</span><span>512 GiB RAM</span></div>
+      <h3 id="host-A">doris-node-a</h3>
+      <p>3 FE · 3 BE · 本地数据盘</p>
+      <div class="capacity"><div><span>本机 BE 副本数据</span><b>1,200 GiB <small>· 48%</small></b></div><div class="bar" aria-hidden="true" style="--share:48%"></div></div>
+    </header>
+    <div class="host-inner">
+      <section class="pod-group fe-group" aria-label="A 节点的三个 FE Pod">
+        <div class="group-label"><b>FE Pods</b><span>SQL · 元数据</span></div>
+        <section class="pod fe-pod" aria-labelledby="fe-0">
+  <div class="pod-name"><h4 id="fe-0">fe-0</h4><span>Master</span></div>
+  <p class="traffic-role"><b class="control-term">建事务，协调发布</b><span>从 Catalog 取表结构和副本位置，收集写入回报，达到事务条件后协调发布 v42。</span></p>
+  <div class="caps"><span>Request <b>16 GiB</b></span><span>Limit <b>64 GiB</b></span></div>
+  <div class="process">
+    <div class="process-title"><b>FE 进程</b><span>Java · JVM</span></div>
+    <dl class="layers">
+      <div><dt>Java 堆 · <code>-Xms12g -Xmx12g</code></dt><dd>Catalog、SQL 计划、事务对象。请求期间增加，GC 回收不可达对象。</dd></div>
+      <div><dt>非堆与原生分配</dt><dd>Metaspace、JIT Code Cache、Direct Buffer、JNI。</dd></div>
+      <div><dt>线程栈 · <code>-Xss</code></dt><dd>每个线程保存自己的调用帧和局部变量。</dd></div>
+    </dl>
+  </div>
+</section>
+        <ul class="peers"><li><div><b>fe-3</b><span>Observer</span></div><p class="peer-role">回放元数据日志 · 本次未接入</p><div class="caps"><span>Request <b>16 GiB</b></span><span>Limit <b>64 GiB</b></span></div></li><li><div><b>fe-4</b><span>Observer</span></div><p class="peer-role">回放元数据日志 · 本次未接入</p><div class="caps"><span>Request <b>16 GiB</b></span><span>Limit <b>64 GiB</b></span></div></li></ul>
+      </section>
+      <div class="host-link"><span>跨机 → B 的 be-3：导入计划、事务状态</span></div>
+      <section class="pod-group be-group" aria-label="A 节点的三个 BE Pod">
+        <div class="group-label"><b>BE Pods</b><span>执行 · 存储</span></div>
+        <section class="pod be-pod" aria-labelledby="be-0">
+  <div class="pod-name"><h4 id="be-0">be-0</h4><span>560 GiB 数据</span></div>
+  <p class="traffic-role"><b class="read-term">扫描 Replica A，同时接收写入</b><span>按 Fragment 指定的 T-03 和可见版本读本地 Segment，做部分聚合。导入时接收 B 节点 be-3 发来的行。</span></p>
+  <div class="caps"><span>Request <b>16 GiB</b></span><span>Limit <b>80 GiB</b></span></div>
+  <div class="process">
+    <div class="process-title"><b>BE 进程</b><span>C++ · <code>mem_limit ≈ 72 GiB</code></span></div>
+    <dl class="layers">
+      <div><dt>原生堆 · Jemalloc</dt><dd><span class="term write-term">写</span> MemTable、序列化缓冲。<span class="term read-term">读</span> 解压列页、Join、聚合。RPC 和缓存也会分配。</dd></div>
+      <div><dt>线程栈与其他映射</dt><dd>原生线程栈保存函数调用帧。Java Connector / UDF 还可引入嵌入式 JVM。</dd></div>
+    </dl>
+    <div class="tracking"><h5>MemTracker · 对进程分配的记账</h5><div><p><b>Tracked</b><span>Query、Load、Compaction、Cache 等已归属内存。</span></p><p><b>Untracked</b><span>部分 RPC、JVM 或元数据等未归属内存。</span></p></div></div>
+  </div>
+</section>
+        <ul class="peers"><li><div><b>be-1</b><span>390 GiB 数据</span></div><p class="peer-role">持有其他 Tablet · 未分到 T-03</p><div class="caps"><span>Request <b>16 GiB</b></span><span>Limit <b>80 GiB</b></span></div></li><li><div><b>be-2</b><span>250 GiB 数据</span></div><p class="peer-role">持有其他 Tablet · 未分到 T-03</p><div class="caps"><span>Request <b>16 GiB</b></span><span>Limit <b>80 GiB</b></span></div></li></ul>
+      </section>
+      <div class="host-link io"><span>↓ 刷盘 / Compaction</span><span>↑ 本次扫描列页</span></div>
+      <section class="disk" id="disk-a" aria-label="A 节点的本地卷">
+        <div class="group-label"><b>本地磁盘 · PVC / Local PV</b><span>持久化</span></div>
+        <div class="disk-meta"><b>FE 卷</b><span><code>doris-meta/image</code> 检查点 · <code>doris-meta/bdb</code> 编辑日志</span></div>
+        <div class="disk-be"><b>BE 卷 · <code>storage/data</code></b><span><code>be-0</code> 保存 <code>T-03</code> 的 Replica A</span>
+          <div class="rowsets"><span>Rowset v41</span><span>Rowset v42</span></div>
+          <div class="segment"><b>展开 v42</b><span>Segment 0 / 1 → 编码、压缩的列页</span><code>order_id · city · price</code></div>
+        </div>
+      </section>
+    </div>
+  </article>
+  <article class="host" aria-labelledby="host-B">
+    <header class="host-head">
+      <div class="host-kicker"><span>物理节点 02</span><span>512 GiB RAM</span></div>
+      <h3 id="host-B">doris-node-b</h3>
+      <p>3 FE · 3 BE · 本地数据盘</p>
+      <div class="capacity"><div><span>本机 BE 副本数据</span><b>780 GiB <small>· 31%</small></b></div><div class="bar" aria-hidden="true" style="--share:31%"></div></div>
+    </header>
+    <div class="host-inner">
+      <section class="pod-group fe-group" aria-label="B 节点的三个 FE Pod">
+        <div class="group-label"><b>FE Pods</b><span>SQL · 元数据</span></div>
+        <section class="pod fe-pod" aria-labelledby="fe-1">
+  <div class="pod-name"><h4 id="fe-1">fe-1</h4><span>Follower</span></div>
+  <p class="traffic-role"><b class="read-term">接入并规划本次查询</b><span>从已回放的元数据取分区边界和可见版本，为 T-03 选中 be-0，并汇集 BE 执行结果。</span></p>
+  <div class="caps"><span>Request <b>16 GiB</b></span><span>Limit <b>64 GiB</b></span></div>
+  <div class="process">
+    <div class="process-title"><b>FE 进程</b><span>Java · JVM</span></div>
+    <dl class="layers">
+      <div><dt>Java 堆 · <code>-Xms12g -Xmx12g</code></dt><dd>Catalog、SQL 计划、事务对象。请求期间增加，GC 回收不可达对象。</dd></div>
+      <div><dt>非堆与原生分配</dt><dd>Metaspace、JIT Code Cache、Direct Buffer、JNI。</dd></div>
+      <div><dt>线程栈 · <code>-Xss</code></dt><dd>每个线程保存自己的调用帧和局部变量。</dd></div>
+    </dl>
+  </div>
+</section>
+        <ul class="peers"><li><div><b>fe-5</b><span>Observer</span></div><p class="peer-role">回放元数据日志 · 本次未接入</p><div class="caps"><span>Request <b>16 GiB</b></span><span>Limit <b>64 GiB</b></span></div></li><li><div><b>fe-6</b><span>Observer</span></div><p class="peer-role">回放元数据日志 · 本次未接入</p><div class="caps"><span>Request <b>16 GiB</b></span><span>Limit <b>64 GiB</b></span></div></li></ul>
+      </section>
+      <div class="host-link"><span>跨机 → A 的 be-0：下发查询 Fragment</span></div>
+      <section class="pod-group be-group" aria-label="B 节点的三个 BE Pod">
+        <div class="group-label"><b>BE Pods</b><span>执行 · 存储</span></div>
+        <section class="pod be-pod" aria-labelledby="be-3">
+  <div class="pod-name"><h4 id="be-3">be-3</h4><span>340 GiB 数据</span></div>
+  <p class="traffic-role"><b class="write-term">接收并分发导入数据</b><span>依据 FE 的列定义、分区边界和分桶规则解析每行，把 T-03 的行发给 A / B / C，并在本机写 Replica B。</span></p>
+  <div class="caps"><span>Request <b>16 GiB</b></span><span>Limit <b>80 GiB</b></span></div>
+  <div class="process">
+    <div class="process-title"><b>BE 进程</b><span>C++ · <code>mem_limit ≈ 72 GiB</code></span></div>
+    <dl class="layers">
+      <div><dt>原生堆 · Jemalloc</dt><dd><span class="term write-term">写</span> MemTable、序列化缓冲。<span class="term read-term">读</span> 解压列页、Join、聚合。RPC 和缓存也会分配。</dd></div>
+      <div><dt>线程栈与其他映射</dt><dd>原生线程栈保存函数调用帧。Java Connector / UDF 还可引入嵌入式 JVM。</dd></div>
+    </dl>
+    <div class="tracking"><h5>MemTracker · 对进程分配的记账</h5><div><p><b>Tracked</b><span>Query、Load、Compaction、Cache 等已归属内存。</span></p><p><b>Untracked</b><span>部分 RPC、JVM 或元数据等未归属内存。</span></p></div></div>
+  </div>
+</section>
+        <ul class="peers"><li id="be-4"><div><b>be-4</b><span>260 GiB 数据</span></div><p class="peer-role">本次运行最终聚合 Fragment</p><div class="caps"><span>Request <b>16 GiB</b></span><span>Limit <b>80 GiB</b></span></div></li><li><div><b>be-5</b><span>180 GiB 数据</span></div><p class="peer-role">持有其他 Tablet · 未分到 T-03</p><div class="caps"><span>Request <b>16 GiB</b></span><span>Limit <b>80 GiB</b></span></div></li></ul>
+      </section>
+      <div class="host-link io"><span>↓ 刷盘 Replica B · 本次未扫描 T-03</span></div>
+      <section class="disk" id="disk-b" aria-label="B 节点的本地卷">
+        <div class="group-label"><b>本地磁盘 · PVC / Local PV</b><span>持久化</span></div>
+        <div class="disk-meta"><b>FE 卷</b><span><code>doris-meta/image</code> 检查点 · <code>doris-meta/bdb</code> 编辑日志</span></div>
+        <div class="disk-be"><b>BE 卷 · <code>storage/data</code></b><span><code>be-3</code> 保存 <code>T-03</code> 的 Replica B</span>
+          <div class="rowsets"><span>Rowset v41</span><span>Rowset v42</span></div>
+          <div class="segment"><b>展开 v42</b><span>Segment 0 / 1 → 编码、压缩的列页</span><code>order_id · city · price</code></div>
+        </div>
+      </section>
+    </div>
+  </article>
+  <article class="host" aria-labelledby="host-C">
+    <header class="host-head">
+      <div class="host-kicker"><span>物理节点 03</span><span>512 GiB RAM</span></div>
+      <h3 id="host-C">doris-node-c</h3>
+      <p>3 FE · 3 BE · 本地数据盘</p>
+      <div class="capacity"><div><span>本机 BE 副本数据</span><b>540 GiB <small>· 21%</small></b></div><div class="bar" aria-hidden="true" style="--share:21%"></div></div>
+    </header>
+    <div class="host-inner">
+      <section class="pod-group fe-group" aria-label="C 节点的三个 FE Pod">
+        <div class="group-label"><b>FE Pods</b><span>SQL · 元数据</span></div>
+        <section class="pod fe-pod" aria-labelledby="fe-2">
+  <div class="pod-name"><h4 id="fe-2">fe-2</h4><span>Follower</span></div>
+  <p class="traffic-role"><b class="control-term">同步元数据日志</b><span>回放 Master 的日志，保持本地 Catalog 可用，并作为投票成员参与选主。</span></p>
+  <div class="caps"><span>Request <b>16 GiB</b></span><span>Limit <b>64 GiB</b></span></div>
+  <div class="process">
+    <div class="process-title"><b>FE 进程</b><span>Java · JVM</span></div>
+    <dl class="layers">
+      <div><dt>Java 堆 · <code>-Xms12g -Xmx12g</code></dt><dd>Catalog、SQL 计划、事务对象。请求期间增加，GC 回收不可达对象。</dd></div>
+      <div><dt>非堆与原生分配</dt><dd>Metaspace、JIT Code Cache、Direct Buffer、JNI。</dd></div>
+      <div><dt>线程栈 · <code>-Xss</code></dt><dd>每个线程保存自己的调用帧和局部变量。</dd></div>
+    </dl>
+  </div>
+</section>
+        <ul class="peers"><li><div><b>fe-7</b><span>Observer</span></div><p class="peer-role">回放元数据日志 · 本次未接入</p><div class="caps"><span>Request <b>16 GiB</b></span><span>Limit <b>64 GiB</b></span></div></li><li><div><b>fe-8</b><span>Observer</span></div><p class="peer-role">回放元数据日志 · 本次未接入</p><div class="caps"><span>Request <b>16 GiB</b></span><span>Limit <b>64 GiB</b></span></div></li></ul>
+      </section>
+      <div class="host-link"><span>跨机 ← A 的 fe-0：同步元数据日志</span></div>
+      <section class="pod-group be-group" aria-label="C 节点的三个 BE Pod">
+        <div class="group-label"><b>BE Pods</b><span>执行 · 存储</span></div>
+        <section class="pod be-pod" aria-labelledby="be-6">
+  <div class="pod-name"><h4 id="be-6">be-6</h4><span>220 GiB 数据</span></div>
+  <p class="traffic-role"><b class="write-term">写入 Replica C</b><span>收到 B 节点发来的行后，按 Tablet ID 找到本地 writer，累积 MemTable、刷盘并报告写入状态。</span></p>
+  <div class="caps"><span>Request <b>16 GiB</b></span><span>Limit <b>80 GiB</b></span></div>
+  <div class="process">
+    <div class="process-title"><b>BE 进程</b><span>C++ · <code>mem_limit ≈ 72 GiB</code></span></div>
+    <dl class="layers">
+      <div><dt>原生堆 · Jemalloc</dt><dd><span class="term write-term">写</span> MemTable、序列化缓冲。<span class="term read-term">读</span> 解压列页、Join、聚合。RPC 和缓存也会分配。</dd></div>
+      <div><dt>线程栈与其他映射</dt><dd>原生线程栈保存函数调用帧。Java Connector / UDF 还可引入嵌入式 JVM。</dd></div>
+    </dl>
+    <div class="tracking"><h5>MemTracker · 对进程分配的记账</h5><div><p><b>Tracked</b><span>Query、Load、Compaction、Cache 等已归属内存。</span></p><p><b>Untracked</b><span>部分 RPC、JVM 或元数据等未归属内存。</span></p></div></div>
+  </div>
+</section>
+        <ul class="peers"><li><div><b>be-7</b><span>180 GiB 数据</span></div><p class="peer-role">持有其他 Tablet · 未分到 T-03</p><div class="caps"><span>Request <b>16 GiB</b></span><span>Limit <b>80 GiB</b></span></div></li><li><div><b>be-8</b><span>140 GiB 数据</span></div><p class="peer-role">持有其他 Tablet · 未分到 T-03</p><div class="caps"><span>Request <b>16 GiB</b></span><span>Limit <b>80 GiB</b></span></div></li></ul>
+      </section>
+      <div class="host-link io"><span>↓ 刷盘 Replica C · 本次未扫描 T-03</span></div>
+      <section class="disk" id="disk-c" aria-label="C 节点的本地卷">
+        <div class="group-label"><b>本地磁盘 · PVC / Local PV</b><span>持久化</span></div>
+        <div class="disk-meta"><b>FE 卷</b><span><code>doris-meta/image</code> 检查点 · <code>doris-meta/bdb</code> 编辑日志</span></div>
+        <div class="disk-be"><b>BE 卷 · <code>storage/data</code></b><span><code>be-6</code> 保存 <code>T-03</code> 的 Replica C</span>
+          <div class="rowsets"><span>Rowset v41</span><span>Rowset v42</span></div>
+          <div class="segment"><b>展开 v42</b><span>Segment 0 / 1 → 编码、压缩的列页</span><code>order_id · city · price</code></div>
+        </div>
+      </section>
+    </div>
+  </article></div>
+        <div class="cluster-foot">
+          <p class="memory-foot"><b>线程栈、原生堆与 Heap Profile</b><span>线程栈保存线程正在执行的函数调用帧。Jemalloc Heap Profile 抽样记录原生堆分配时的调用栈，再按调用栈汇总仍存活的分配。MemTracker 按用途记账，原生堆同时可有 Tracked 和 Untracked 分配。例如部分 RPC 缓冲增长时，RSS 可能上升，而 Query / Load 的跟踪值变化很小。</span></p>
+          <p><b>Request、Limit 和宿主机</b><span>每个容器的 Request 用于调度，Limit 由 cgroup 执行。进程 RSS 统计常驻页，容器记账还可包括文件页缓存等。宿主机 <code>MemAvailable</code> 估算整台机器可用的内存。</span></p>
+          <p><b>限制在哪里生效</b><span>FE 的 <code>-Xmx</code> 约束 Java 堆。BE 可能因单查询执行内存限制 <code>exec_mem_limit</code> 或进程级保护 <code>mem_limit</code> 拒绝分配、取消任务。容器达到硬限制且回收不足时，内核可能触发 OOM Kill。</span></p>
+        </div>
+      </section>
+
+    </figure>
+
+    <footer class="sources">
+      <span>参考资料</span>
+      <a href="https://doris.apache.org/docs/4.x/key-features/mpp/">MPP 与 Fragment</a>
+      <a href="https://doris.apache.org/docs/4.x/key-features/load-transaction/">导入事务</a>
+      <a href="https://doris.apache.org/docs/4.x/features-architecture/system-architecture/">Doris 系统架构</a>
+      <a href="https://doris.apache.org/docs/4.x/table-design/data-partitioning/basic-concepts/">分区与分桶</a>
+      <a href="https://doris.apache.org/docs/4.x/key-features/data-compaction/">Compaction</a>
+      <a href="https://doris.apache.org/docs/4.x/admin-manual/trouble-shooting/memory-management/overview/">BE 内存管理</a>
+      <a href="https://doris.apache.org/docs/4.x/admin-manual/trouble-shooting/memory-management/memory-analysis/heap-profile-memory-analysis/">Heap Profile</a>
+      <a href="https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/">K8s 容器资源</a>
+    </footer>
+  </main>
+</body>
+</html>
