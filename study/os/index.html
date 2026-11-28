@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Linux 内存架构图</title>
+  <meta name="description" content="从一段 C 代码看线程栈、堆、虚拟地址、物理页和内存指标。">
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <header class="mast"><div class="shell mast-inner"><span>Linux / 内存图解</span><nav aria-label="页面导航"><a href="#architecture">架构图</a><a href="#observation">内存监控</a><a href="#verify">Linux 验证</a></nav></div></header>
+  <main class="shell">
+    <div class="intro"><h1>Linux 内存架构图</h1><p>从 <code>int *p = malloc(...)</code> 出发，看指针、整数对象和线程的执行现场各在哪里，以及 CPU 如何找到实际的物理页。</p></div>
+    <section id="architecture" class="workbench" aria-label="代码和内存架构交互图">
+      <aside class="code-panel panel">
+        <div class="panel-head"><h2>C 代码</h2><span>Linux · POSIX</span></div>
+        <div class="choices" role="group" aria-label="选择代码例子">
+          <button type="button" data-example="threads" aria-pressed="true">进程内线程</button>
+          <button type="button" data-example="shared" aria-pressed="false">进程间共享页</button>
+        </div>
+        <pre><code id="source"></code></pre>
+        <p id="build" class="build"></p>
+        <a id="download" href="memory.c" download>保存示例源码 ↓</a>
+        <p class="micro">图中 PID、TID、地址与执行时刻均为示意。线程示例选择了两个线程的调用帧都存在时观察。</p>
+      </aside>
+      <div class="diagram panel" id="diagram">
+        <div class="panel-head"><h2>从执行现场到物理内存</h2></div>
+        <div id="steps" class="choices steps" role="group" aria-label="选择观察时刻"></div>
+        <p class="micro">点击图中的节点，对照左边的代码和下方说明。</p>
+        <div id="topology"></div>
+        <div class="inspector" aria-live="polite">
+          <h3 id="focus-title"></h3>
+          <p id="plain"></p>
+          <p id="technical"></p>
+        </div>
+      </div>
+    </section>
+    <section id="observation" class="section">
+      <h2>监控里的内存从哪来？</h2>
+      <p>同一批页可以按进程统计，也可以按容器所属的控制组（cgroup）统计。先确定图表的统计范围。</p>
+      <div class="metric-grid">
+        <article class="panel metric"><h3>进程 RSS / PSS</h3><div class="meter"><span>私有页</span><span>共享页</span></div><p>RSS（Resident Set Size，常驻集大小）统计当前驻留的映射页。A、B 都映射同一驻留页时，各自的 RSS 都计入整页。PSS（Proportional Set Size，按比例分摊的内存）则将共享页按映射者分摊。</p><code>/proc/&lt;PID&gt;/smaps_rollup</code></article>
+        <article class="panel metric"><h3>容器 RSS / Working Set</h3><div class="meter container-meter"><span>匿名等</span><span>文件缓存等</span><span>inactive_file</span></div><p>Prometheus 采集导出器提供的数据。cAdvisor 的 <code>container_memory_rss</code> 来自控制组统计，具体口径随 cgroup 版本而异。<code>container_memory_working_set_bytes</code> 通常按用量减非活跃文件页计算，下限为 0。</p><code>Working Set = max(usage − inactive_file, 0)</code></article>
+      </div>
+      <p class="micro">例如 A、B 都映射同一个 4 KiB 驻留页，各自的 RSS 都计入 4 KiB，PSS 各计 2 KiB。控制组用量还可包含文件缓存和内核内存，Working Set 仍可能含可回收页。</p>
+    </section>
+    <section id="verify" class="section verify">
+      <h2>在 Linux 上对照</h2>
+      <pre><code>ps -T -p "$pid"                 # 查看 PID 与各线程 TID
+cat "/proc/$pid/maps"           # 查看虚拟地址范围和映射
+cat "/proc/$pid/smaps_rollup"   # 查看进程的 RSS 与 PSS
+cat "/proc/$pid/status"         # 对照 VmSize、VmRSS 和 Threads</code></pre>
+      <p>把 <code>pid</code> 设成目标进程的实际 PID，并在进程仍运行时执行。<code>[stack]</code> 通常标识主线程栈，其他线程栈可能显示为匿名映射。<code>maps</code> 展示虚拟地址区间。</p>
+    </section>
+  </main>
+  <footer class="shell"><a href="https://chatgpt.com/share/6afb06f8-524c-83ec-8421-ade9a64f6b65">原始参考</a><a href="https://docs.kernel.org/mm/process_addrs.html">Linux 地址空间</a><a href="https://docs.kernel.org/filesystems/proc.html">Linux /proc</a><a href="https://github.com/google/cadvisor/blob/master/docs/storage/prometheus.md">cAdvisor 指标</a></footer>
+</body>
+</html>
+

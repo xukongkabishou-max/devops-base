@@ -1,0 +1,750 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="以 8 张 A100、TP=8 为例，连接 vLLM 请求调度、Transformer 张量计算与 GPU 硬件执行的桌面阅读指南。">
+  <title>vLLM 推理流程与 A100 硬件映射</title>
+  <style>
+    :root { color-scheme:light; --paper:#fff; --ground:#edf2f6; --ink:#203348; --muted:#52677a; --line:#cfdae4; --blue:#285d89; --green:#237354; --orange:#a65522; font:17px/1.85 "Microsoft YaHei UI","Microsoft YaHei","Segoe UI",sans-serif; }
+    * { box-sizing:border-box; }
+    html { scroll-behavior:smooth; scroll-padding-top:28px; }
+    body { margin:0; background:var(--ground); color:var(--ink); }
+    a { color:var(--blue); text-underline-offset:4px; }
+    a:hover { text-decoration-thickness:2px; }
+    :focus-visible { outline:3px solid #286caa; outline-offset:4px; }
+    .skip { position:fixed; left:20px; top:-90px; z-index:10; padding:10px 20px; background:white; }
+    .skip:focus { top:10px; }
+    .page-head { max-width:1660px; margin:auto; padding:46px 36px 30px; }
+    .head-row { display:flex; justify-content:space-between; align-items:baseline; gap:30px; }
+    h1,h2,h3,h4,p,figure { margin:0; }
+    h1 { font-size:clamp(32px,2.5vw,43px); letter-spacing:-.025em; line-height:1.4; font-weight:700; }
+    .subtitle { max-width:880px; color:var(--muted); margin-top:14px; }
+    .original { white-space:nowrap; font-size:14px; }
+    .workspace { display:grid; grid-template-columns:172px minmax(0,850px) minmax(220px,270px); gap:30px; max-width:1660px; padding:0 36px 60px; margin:auto; align-items:start; justify-content:center; }
+    .toc { position:sticky; top:26px; max-height:calc(100vh - 52px); overflow:auto; font-size:14px; padding:2px 10px 20px 0; }
+    .toc h2 { font-size:15px; margin:0 0 12px; }
+    .toc a { display:block; padding:7px 10px; margin:2px 0; border-left:3px solid transparent; text-decoration:none; color:var(--muted); line-height:1.55; }
+    .toc a[aria-current="location"] { color:var(--blue); border-left-color:var(--blue); background:#dfeaf4; font-weight:700; }
+    .toc .toc-extra { margin-top:14px; padding-top:12px; border-top:1px solid var(--line); }
+    main { min-width:0; }
+    .chapter { background:var(--paper); border:1px solid var(--line); border-radius:10px; padding:30px 36px 34px; margin-bottom:24px; scroll-margin-top:26px; }
+    .chapter > h2 { font-size:27px; line-height:1.5; margin-bottom:18px; color:var(--blue); }
+    .chapter h3 { font-size:20px; line-height:1.55; margin:28px 0 10px; }
+    .chapter h4 { font-size:17px; margin:20px 0 8px; }
+    .chapter p + p { margin-top:12px; }
+    .chapter ul,.chapter ol { padding-left:1.45em; margin:12px 0; }
+    .chapter li + li { margin-top:7px; }
+    .chapter .lead { font-size:18px; }
+    .prefill > h2 { color:var(--green); }
+    .decode > h2 { color:var(--orange); }
+    .note { margin:18px 0; padding:13px 17px; background:#f0f5fa; border-left:4px solid #7a9bb9; border-radius:0 6px 6px 0; font-size:15px; }
+    .note.green { background:#edf7f1; border-color:var(--green); }
+    .note.orange { background:#fcf2e9; border-color:var(--orange); }
+    .note p + p { margin-top:7px; }
+    .small { font-size:14px; color:var(--muted); }
+    .table-wrap { overflow-x:auto; margin:16px 0; }
+    table { border-collapse:collapse; width:100%; font-size:15px; line-height:1.65; }
+    caption { text-align:left; margin-bottom:9px; font-size:14px; color:var(--muted); }
+    th,td { border:1px solid var(--line); padding:10px 12px; text-align:left; vertical-align:top; }
+    th { background:#eaf1f7; font-weight:650; }
+    td:first-child { font-weight:600; }
+    code { font-family:Consolas,"Microsoft YaHei",monospace; font-size:.92em; }
+    :not(pre) > code { overflow-wrap:anywhere; }
+    pre { margin:16px 0; padding:18px 20px; background:#f1f5f8; border:1px solid var(--line); border-radius:6px; overflow:auto; font:15px/1.8 Consolas,"Microsoft YaHei",monospace; tab-size:2; }
+    pre code { font-size:inherit; }
+    .equation { margin:16px 0; padding:16px 18px; background:#f0f6fa; border-left:3px solid var(--blue); overflow-x:auto; font:16px/1.9 Consolas,"Microsoft YaHei",monospace; white-space:pre; }
+    figure { margin:20px 0; }
+    figcaption { margin-top:10px; color:var(--muted); font-size:14px; line-height:1.7; }
+    .flow { padding:20px; border:1px solid var(--line); border-radius:8px; background:#f7fafc; }
+    .flow-line { display:flex; align-items:stretch; gap:8px; }
+    .flow-node { flex:1; min-width:0; padding:13px 10px; border:1px solid #c6d7e5; background:#fff; border-radius:5px; font-size:15px; text-align:center; line-height:1.6; }
+    .flow-node strong,.flow-node span { display:block; }
+    .flow-node span { font-size:13px; color:var(--muted); margin-top:4px; }
+    .flow-node.prefill-node { border-top:4px solid var(--green); }
+    .flow-node.decode-node { border-top:4px solid var(--orange); }
+    .connector { display:flex; align-items:center; color:#637d92; }
+    .flow-return { margin-top:14px; padding-top:12px; border-top:1px dashed #b5c9d8; font-size:14px; color:var(--muted); text-align:center; }
+    .lanes { border:1px solid var(--line); border-radius:7px; overflow:hidden; }
+    .lane { display:grid; grid-template-columns:125px minmax(0,1fr); }
+    .lane + .lane { border-top:1px solid var(--line); }
+    .lane-title { padding:16px; background:#eaf1f7; font-weight:650; font-size:15px; }
+    .lane-body { padding:15px 18px; font-size:15px; }
+    .rank-array { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; margin:14px 0; }
+    .rank { background:#f1f6fa; padding:11px 8px; text-align:center; border:1px solid #d0dce6; border-radius:5px; font-size:14px; line-height:1.6; }
+    .rank b,.rank span { display:block; }
+    .rank span { margin-top:4px; color:var(--muted); font-size:13px; }
+    .rank:first-child { background:#e7f2ec; border-color:#81ae98; }
+    .step { margin-top:26px; padding-top:24px; border-top:1px solid var(--line); }
+    .step h3 { margin-top:0; }
+    .mapping { display:flex; align-items:baseline; gap:12px; margin:14px 0 0; font-size:14px; color:var(--muted); }
+    .mapping b { white-space:nowrap; color:var(--blue); }
+    .quick { position:sticky; top:26px; border:1px solid #afc4d7; border-radius:8px; background:#e3edf5; padding:18px; font-size:14px; line-height:1.75; max-height:calc(100vh - 52px); overflow:auto; }
+    .quick h2 { font-size:18px; color:var(--blue); margin-bottom:8px; }
+    .quick h3 { margin:18px 0 6px; font-size:15px; }
+    .quick dl { margin:10px 0; }
+    .quick dl div { display:flex; justify-content:space-between; gap:10px; padding:6px 0; border-bottom:1px solid #c5d4df; }
+    .quick dt { color:var(--muted); }
+    .quick dd { margin:0; font-weight:650; }
+    .quick a { display:block; margin-top:12px; }
+    .quick .scope { border-top:1px solid #b9cddb; margin-top:16px; padding-top:12px; font-size:13px; color:var(--muted); }
+    .mem-level { border:1px solid #bfd0dd; border-radius:6px; margin:10px 0; padding:14px 18px; background:#f3f7fa; font-size:15px; }
+    .mem-level strong { display:block; color:var(--blue); }
+    .mem-level span { color:var(--muted); }
+    .mem-link { text-align:center; font-size:14px; color:var(--muted); }
+    details { border-top:1px solid var(--line); padding:14px 0; }
+    summary { cursor:pointer; font-weight:650; color:var(--blue); }
+    details[open] summary { margin-bottom:12px; }
+    .glossary p { font-size:16px; }
+    .references { font-size:15px; }
+    .references li { margin-bottom:12px; overflow-wrap:anywhere; }
+    .references span { display:block; color:var(--muted); font-size:14px; }
+    .chapter-footer { margin:24px 0 0; padding-top:15px; border-top:1px solid var(--line); color:var(--muted); font-size:14px; }
+    .page-footer { text-align:center; color:var(--muted); font-size:14px; padding:6px 0 30px; }
+    @media (max-width:1279px) { .workspace { grid-template-columns:150px minmax(0,1fr); gap:24px; padding-right:28px; padding-left:28px; } .quick { display:none; } .chapter { padding:28px 32px; } .page-head { padding-left:28px; padding-right:28px; } }
+    @media (prefers-reduced-motion:reduce) { html { scroll-behavior:auto; } }
+    @media print { body { background:white; } .toc,.quick,.skip,.original { display:none; } .workspace { display:block; max-width:none; padding:0; } .page-head { padding:0 0 20px; } .chapter { border:none; padding:15px 0; break-inside:auto; } h2,h3,summary { break-after:avoid; } table,figure,pre { break-inside:avoid; } details { display:block; } details::details-content { content-visibility:visible; } .page-footer { display:none; } }
+
+    /* Integrated architecture: scoped additions; the article below is unchanged. */
+    .arch-intro { max-width:1660px; margin:0 auto 36px; padding:0 36px; }
+    .arch-panel { background:#fff; border:1px solid var(--line); border-radius:10px; padding:26px 26px 20px; }
+    .arch-heading { display:flex; gap:24px; align-items:baseline; justify-content:space-between; margin-bottom:10px; }
+    .arch-heading h2 { font-size:28px; line-height:1.5; color:var(--blue); }
+    .arch-heading a { white-space:nowrap; font-size:15px; }
+    .arch-intro p { max-width:1050px; font-size:16px; color:var(--muted); }
+    .arch-intro figure { margin:18px 0 0; }
+    .arch-scroll { overflow-x:auto; border:1px solid #d4e0e9; border-radius:7px; background:#f8fbfd; }
+    .arch-scroll svg { display:block; width:100%; min-width:1180px; height:auto; }
+    .arch-legend { display:flex; gap:24px; flex-wrap:wrap; font-size:14px; margin:15px 0 0; }
+    .arch-legend span { display:inline-flex; align-items:center; gap:8px; }
+    .arch-legend i { display:inline-block; width:30px; height:0; border-top:3px solid #285d89; }
+    .arch-legend .arch-return { border-color:#a65522; }
+    .arch-legend .arch-fabric { border-color:#237354; }
+    .arch-legend .arch-expand { border-color:#7b8e9c; border-top-style:dashed; }
+    .arch-intro figcaption { max-width:1200px; }
+    @media print { .arch-intro { padding:0; margin:0 0 24px; } .arch-panel { border:none; padding:0; } .arch-scroll svg { min-width:0; } .arch-heading a { display:none; } }
+  </style>
+</head>
+<body id="top">
+<a class="skip" href="#overview">跳到正文</a>
+<header class="page-head">
+  <div class="head-row"><h1>vLLM 推理流程与 A100 硬件映射</h1><a class="original" href="https://n0t6ertp4yo.feishu.cn/wiki/ISAEwIa7siXQrWkUrMGcUVAInwh" target="_blank" rel="noopener noreferrer">飞书原文</a></div>
+  <p class="subtitle">从一个请求进入引擎，到第一个 Token 和后续输出。以 8 张 A100、TP = 8 为例，把调度、张量形状、跨卡通信与显存访问串起来。</p>
+</header>
+<section class="arch-intro" id="system-architecture" aria-labelledby="system-architecture-title">
+  <div class="arch-panel">
+    <div class="arch-heading"><h2 id="system-architecture-title">先把程序、CPU 与 GPU 放进同一张图</h2><a href="architecture-overview.svg" target="_blank" rel="noopener">单独打开矢量大图</a></div>
+    <p>从上往下看：请求进入 CPU 上的 vLLM，经主机连接交给 GPU；从左往右看：8 卡协作，再展开 GPU 0 的计算单元与存储。后文逐步解释图中的每个环节。</p>
+    <div class="arch-legend" aria-label="图例"><span><i aria-hidden="true"></i>①…⑨ 逻辑依赖顺序</span><span><i class="arch-return" aria-hidden="true"></i>⑧ / ⑨ 结果与响应</span><span><i class="arch-fabric" aria-hidden="true"></i>∥ 并行参与 / ↔ 双向通信</span><span><i class="arch-expand" aria-hidden="true"></i>局部展开，非数据传输</span></div>
+    <figure>
+      <div class="arch-scroll" tabindex="0" role="region" aria-label="整体架构图，较窄窗口可横向滚动"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1480 3070" width="1480" height="3070" role="img" aria-labelledby="arch-svg-title arch-svg-desc" style="font-family:'Microsoft YaHei','Segoe UI',sans-serif">
+<title id="arch-svg-title">vLLM 与 A100：编号执行链、跨卡并行和各级数据存储示例</title>
+<desc id="arch-svg-desc">步骤一处理 HTTP 输入，步骤二调度，步骤三由 GPU Worker 在 CPU 侧准备输入、位置与 KV 映射，步骤四通过 CUDA 与 PCIe 提交执行，步骤五八卡并行参与，步骤六每层先本地计算再跨卡归并，步骤七计算 Logits 并采样，步骤八回传所需 Token 结果，步骤九由 CPU 解码并返回客户端。双向箭头表示数据读写而非执行顺序。右侧详细说明 GPU 的寄存器、共享内存、L1、通用执行单元、Tensor Cores、L2 和 HBM 的职责与具体数据示例。</desc>
+<defs>
+<marker id="arch-arrow-285d89" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 Z" fill="#285d89"/></marker>
+<marker id="arch-arrow-a65522" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 Z" fill="#a65522"/></marker>
+<marker id="arch-arrow-237354" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 Z" fill="#237354"/></marker>
+</defs>
+<rect x="0" y="0" width="1480" height="3070" rx="0" fill="#f8fbfd" stroke="#f8fbfd" stroke-width="1.5"/>
+<rect x="40" y="28" width="1400" height="122" rx="8" fill="#e9f2f9" stroke="#b5ccdf" stroke-width="1.5"/>
+<text x="70" y="67" font-size="27" fill="#285d89" font-weight="700" text-anchor="start">客户端向同一个 vLLM 服务发送三个独立请求</text>
+<text x="70" y="109" font-size="22" fill="#203348" font-weight="400" text-anchor="start">请求 A：1024 Token</text>
+<text x="420" y="109" font-size="22" fill="#203348" font-weight="400" text-anchor="start">请求 B：2028 Token</text>
+<text x="770" y="109" font-size="22" fill="#203348" font-weight="400" text-anchor="start">请求 C：3052 Token</text>
+<text x="1220" y="109" font-size="20" fill="#285d89" font-weight="650" text-anchor="start">HTTP Chat API</text>
+<text x="70" y="186" font-size="20" fill="#285d89" font-weight="650" text-anchor="start">①…⑨ 表示逻辑依赖顺序；阶段可以异步重叠，不代表每步都阻塞 CPU。</text>
+<text x="70" y="217" font-size="20" fill="#203348" font-weight="400" text-anchor="start">∥ 表示可并行参与；↔ 表示双向读写或通信；灰色虚线表示局部展开，不是数据传输。</text>
+<path d="M 1080 150 V 247" fill="none" stroke="#285d89" stroke-width="2.5" marker-end="url(#arch-arrow-285d89)"/>
+<text x="1100" y="239" font-size="20" fill="#285d89" font-weight="650" text-anchor="start">① 请求进入</text>
+<path d="M 80 381 H 18 V 118 H 40" fill="none" stroke="#a65522" stroke-width="2.5" marker-end="url(#arch-arrow-a65522)"/>
+<text x="45" y="241" font-size="19" fill="#a65522" font-weight="650" text-anchor="start">⑨ 返回回答</text>
+<rect x="40" y="260" width="1400" height="772" rx="8" fill="#eef4fa" stroke="#9ebbd2" stroke-width="1.5"/>
+<text x="70" y="305" font-size="27" fill="#285d89" font-weight="700" text-anchor="start">CPU 主机端运行 vLLM：处理请求、决定调度、向 GPU 发出工作指令</text>
+<text x="70" y="339" font-size="20" fill="#203348" font-weight="400" text-anchor="start">下列框表示逻辑职责。API 服务、Engine Core、GPU Worker 的主机代码都消耗 CPU 资源。</text>
+<rect x="80" y="371" width="275" height="170" rx="8" fill="#fff" stroke="#b8cbdb" stroke-width="1.5"/>
+<text x="98" y="406" font-size="23" fill="#285d89" font-weight="650" text-anchor="start">① API 服务处理输入</text>
+<text x="98" y="444" font-size="19" fill="#52677a" font-weight="400" text-anchor="start">服务接收 HTTP 消息。</text>
+<text x="98" y="475" font-size="19" fill="#52677a" font-weight="400" text-anchor="start">Tokenizer 将文本变为 ID。</text>
+<text x="98" y="506" font-size="19" fill="#52677a" font-weight="400" text-anchor="start">服务校验长度与采样参数。</text>
+<text x="98" y="537" font-size="19" fill="#52677a" font-weight="400" text-anchor="start">输出时将 ID 解码为文本。</text>
+<rect x="395" y="371" width="425" height="170" rx="8" fill="#fff" stroke="#b8cbdb" stroke-width="1.5"/>
+<text x="413" y="406" font-size="23" fill="#285d89" font-weight="650" text-anchor="start">② Engine Core 选择本轮工作</text>
+<text x="413" y="444" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">调度器从队列中选请求与 Token。</text>
+<text x="413" y="475" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">KV 管理器检查可用块和前缀命中。</text>
+<text x="413" y="506" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">本轮示例：A 1 + B 1004 + C 1043。</text>
+<text x="413" y="537" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">调度结果告诉 Worker 本轮算哪些位置。</text>
+<rect x="860" y="371" width="550" height="170" rx="8" fill="#fff" stroke="#b8cbdb" stroke-width="1.5"/>
+<text x="878" y="406" font-size="23" fill="#285d89" font-weight="650" text-anchor="start">主机内存 RAM 保存主机端数据</text>
+<text x="878" y="444" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">RAM 保存请求状态、Token ID 和调度元数据。</text>
+<text x="878" y="475" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">例如：A 的已生成 ID、B 的已计算 Token 数。</text>
+<text x="878" y="506" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">RAM 也可保存模型加载时的权重缓冲。</text>
+<text x="878" y="537" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">这些数据不等于 GPU HBM 中的完整 KV 池。</text>
+<path d="M 355 434 H 395" fill="none" stroke="#285d89" stroke-width="2.5" marker-end="url(#arch-arrow-285d89)"/>
+<text x="369" y="416" font-size="20" fill="#285d89" font-weight="700" text-anchor="start">②</text>
+<path d="M 820 456 H 860" fill="none" stroke="#285d89" stroke-width="2.5" marker-end="url(#arch-arrow-285d89)" marker-start="url(#arch-arrow-285d89)"/>
+<text x="833" y="438" font-size="19" fill="#203348" font-weight="400" text-anchor="start">↔</text>
+<path d="M 608 541 V 591" fill="none" stroke="#285d89" stroke-width="2.5" marker-end="url(#arch-arrow-285d89)"/>
+<text x="628" y="577" font-size="22" fill="#285d89" font-weight="700" text-anchor="start">③</text>
+<rect x="80" y="591" width="1330" height="368" rx="8" fill="#e0ecf6" stroke="#9ebbd2" stroke-width="1.5"/>
+<text x="101" y="630" font-size="25" fill="#285d89" font-weight="700" text-anchor="start">③ GPU Worker 的主机代码把“调度结果”变成 GPU 能执行的输入与任务</text>
+<text x="101" y="664" font-size="19" fill="#203348" font-weight="400" text-anchor="start">下面仍发生在 CPU 控制侧；实际张量计算交给设备端 Kernel。这里使用第 2 轮的 A / B / C 作逻辑示例。</text>
+<rect x="100" y="692" width="407" height="239" rx="8" fill="#fff" stroke="#b8cbdb" stroke-width="1.5"/>
+<text x="118" y="727" font-size="23" fill="#285d89" font-weight="650" text-anchor="start">③a 组织输入和 KV 定位信息</text>
+<text x="118" y="765" font-size="19" fill="#52677a" font-weight="400" text-anchor="start">Token ID：本轮待算的整数 ID。</text>
+<text x="118" y="796" font-size="19" fill="#52677a" font-weight="400" text-anchor="start">位置：A 为 1024；B 为 1024～2027；</text>
+<text x="118" y="827" font-size="19" fill="#52677a" font-weight="400" text-anchor="start">C 为 0～1042，共 2048 个位置。</text>
+<text x="118" y="858" font-size="19" fill="#52677a" font-weight="400" text-anchor="start">块表：说明各请求的历史 KV 在哪。</text>
+<text x="118" y="889" font-size="19" fill="#52677a" font-weight="400" text-anchor="start">写入槽位：说明新 K/V 应写到哪。</text>
+<text x="118" y="920" font-size="19" fill="#52677a" font-weight="400" text-anchor="start">请求边界：防止 A/B/C 的上下文串线。</text>
+<rect x="542" y="692" width="407" height="239" rx="8" fill="#fff" stroke="#b8cbdb" stroke-width="1.5"/>
+<text x="560" y="727" font-size="23" fill="#285d89" font-weight="650" text-anchor="start">③b 准备 GPU 端输入缓冲</text>
+<text x="560" y="765" font-size="19" fill="#52677a" font-weight="400" text-anchor="start">Worker 复用或更新设备输入缓冲。</text>
+<text x="560" y="796" font-size="19" fill="#52677a" font-weight="400" text-anchor="start">需要时经 H2D 复制 Token ID、位置</text>
+<text x="560" y="827" font-size="19" fill="#52677a" font-weight="400" text-anchor="start">和后端所需的注意力元数据。</text>
+<text x="560" y="858" font-size="19" fill="#52677a" font-weight="400" text-anchor="start">例：设备 input_ids 中有 A 的新 ID，</text>
+<text x="560" y="889" font-size="19" fill="#52677a" font-weight="400" text-anchor="start">也有 B/C 本轮待处理的 ID。</text>
+<text x="560" y="920" font-size="19" fill="#52677a" font-weight="400" text-anchor="start">历史 KV 留在 HBM，不整段回传重算。</text>
+<rect x="984" y="692" width="407" height="239" rx="8" fill="#fff" stroke="#b8cbdb" stroke-width="1.5"/>
+<text x="1002" y="727" font-size="23" fill="#285d89" font-weight="650" text-anchor="start">③c 调用 CUDA 提交执行</text>
+<text x="1002" y="765" font-size="19" fill="#52677a" font-weight="400" text-anchor="start">CPU 经框架 / CUDA 运行时与驱动</text>
+<text x="1002" y="796" font-size="19" fill="#52677a" font-weight="400" text-anchor="start">把任务提交到 CUDA Stream。</text>
+<text x="1002" y="827" font-size="19" fill="#52677a" font-weight="400" text-anchor="start">Kernel 例：QKV 投影、Attention、</text>
+<text x="1002" y="858" font-size="19" fill="#52677a" font-weight="400" text-anchor="start">RMSNorm、FFN 等 GPU 线程任务。</text>
+<text x="1002" y="889" font-size="19" fill="#52677a" font-weight="400" text-anchor="start">适用时重放已捕获的 CUDA Graph，</text>
+<text x="1002" y="920" font-size="19" fill="#52677a" font-weight="400" text-anchor="start">按依赖重用执行图，而非缓存答案。</text>
+<path d="M 507 813 H 542" fill="none" stroke="#285d89" stroke-width="2.5" marker-end="url(#arch-arrow-285d89)"/>
+<text x="511" y="795" font-size="17" fill="#285d89" font-weight="650" text-anchor="start">③b</text>
+<path d="M 949 813 H 984" fill="none" stroke="#285d89" stroke-width="2.5" marker-end="url(#arch-arrow-285d89)"/>
+<text x="953" y="795" font-size="17" fill="#285d89" font-weight="650" text-anchor="start">③c</text>
+<text x="80" y="988" font-size="19" fill="#285d89" font-weight="650" text-anchor="start">CUDA 运行时提供复制、Stream 和启动接口；驱动与设备交互。Kernel 是在 GPU 执行的线程任务。</text>
+<text x="80" y="1017" font-size="19" fill="#285d89" font-weight="650" text-anchor="start">CUDA Stream 按依赖组织任务；GPU 硬件把线程块分派到 SM。CPU 不亲自执行矩阵乘加。</text>
+<path d="M 80 789 H 58 V 560 H 212 V 541" fill="none" stroke="#a65522" stroke-width="2.5" marker-end="url(#arch-arrow-a65522)"/>
+<text x="81" y="581" font-size="18" fill="#a65522" font-weight="650" text-anchor="start">⑨ Worker 交回结果，由 API 解码并响应</text>
+<path d="M 1290 959 V 1045 H 760 V 1080" fill="none" stroke="#285d89" stroke-width="2.5" marker-end="url(#arch-arrow-285d89)"/>
+<text x="785" y="1064" font-size="21" fill="#285d89" font-weight="650" text-anchor="start">④ 提交任务 / 传入需要更新的数据</text>
+<rect x="240" y="1080" width="1000" height="120" rx="8" fill="#fff" stroke="#88a9c5" stroke-width="1.5"/>
+<text x="740" y="1116" font-size="25" fill="#285d89" font-weight="650" text-anchor="middle">CPU ↔ GPU：PCIe Gen4 ×16 主机连接</text>
+<text x="740" y="1151" font-size="22" fill="#285d89" font-weight="650" text-anchor="middle">单向理论带宽约 31.5 GB/s；双向可同时传输，实际有效吞吐更低</text>
+<text x="740" y="1182" font-size="19" fill="#52677a" font-weight="400" text-anchor="middle">16 GT/s × 16 lanes × 128/130 ÷ 8 ≈ 31.5 GB/s，未扣除数据包等额外开销</text>
+<path d="M 520 1200 V 1240 H 385 V 1300" fill="none" stroke="#285d89" stroke-width="2.5" marker-end="url(#arch-arrow-285d89)"/>
+<text x="566" y="1253" font-size="22" fill="#285d89" font-weight="650" text-anchor="start">⑤ ∥ 8 卡参与本轮批次</text>
+<path d="M 1330 1300 V 1240 H 1170 V 1200" fill="none" stroke="#a65522" stroke-width="2.5" marker-end="url(#arch-arrow-a65522)"/>
+<path d="M 1170 1080 V 1052 H 1460 V 974 H 1350 V 959" fill="none" stroke="#a65522" stroke-width="2.5" marker-end="url(#arch-arrow-a65522)"/>
+<text x="1133" y="1284" font-size="20" fill="#a65522" font-weight="650" text-anchor="start">⑧ 回传 Token / 状态</text>
+<rect x="40" y="1300" width="1400" height="1480" rx="8" fill="#f0f6f4" stroke="#acc7b9" stroke-width="1.5"/>
+<text x="70" y="1345" font-size="28" fill="#237354" font-weight="700" text-anchor="start">GPU 设备端：8 × A100 40 GB SXM4，TP = 8</text>
+<text x="70" y="1380" font-size="21" fill="#203348" font-weight="400" text-anchor="start">∥ 各卡计算自己的分片；跨卡归并有依赖，并不保证所有 Kernel 在同一时刻执行。</text>
+<rect x="90" y="1440" width="138" height="113" rx="6" fill="#d9ece3" stroke="#237354" stroke-width="1.5"/>
+<text x="159" y="1472" font-size="22" fill="#237354" font-weight="700" text-anchor="middle">∥ GPU 0</text>
+<text x="159" y="1504" font-size="19" fill="#203348" font-weight="400" text-anchor="middle">Q 0～4</text>
+<text x="159" y="1534" font-size="19" fill="#52677a" font-weight="400" text-anchor="middle">KV 0</text>
+<path d="M 159 1553 V 1600" fill="none" stroke="#237354" stroke-width="2.5" marker-end="url(#arch-arrow-237354)" marker-start="url(#arch-arrow-237354)"/>
+<rect x="245" y="1440" width="138" height="113" rx="6" fill="#fff" stroke="#b8cbdb" stroke-width="1.5"/>
+<text x="314" y="1472" font-size="22" fill="#285d89" font-weight="700" text-anchor="middle">∥ GPU 1</text>
+<text x="314" y="1504" font-size="19" fill="#203348" font-weight="400" text-anchor="middle">Q 5～9</text>
+<text x="314" y="1534" font-size="19" fill="#52677a" font-weight="400" text-anchor="middle">KV 1</text>
+<path d="M 314 1553 V 1600" fill="none" stroke="#237354" stroke-width="2.5" marker-end="url(#arch-arrow-237354)" marker-start="url(#arch-arrow-237354)"/>
+<rect x="400" y="1440" width="138" height="113" rx="6" fill="#fff" stroke="#b8cbdb" stroke-width="1.5"/>
+<text x="469" y="1472" font-size="22" fill="#285d89" font-weight="700" text-anchor="middle">∥ GPU 2</text>
+<text x="469" y="1504" font-size="19" fill="#203348" font-weight="400" text-anchor="middle">Q 10～14</text>
+<text x="469" y="1534" font-size="19" fill="#52677a" font-weight="400" text-anchor="middle">KV 2</text>
+<path d="M 469 1553 V 1600" fill="none" stroke="#237354" stroke-width="2.5" marker-end="url(#arch-arrow-237354)" marker-start="url(#arch-arrow-237354)"/>
+<rect x="555" y="1440" width="138" height="113" rx="6" fill="#fff" stroke="#b8cbdb" stroke-width="1.5"/>
+<text x="624" y="1472" font-size="22" fill="#285d89" font-weight="700" text-anchor="middle">∥ GPU 3</text>
+<text x="624" y="1504" font-size="19" fill="#203348" font-weight="400" text-anchor="middle">Q 15～19</text>
+<text x="624" y="1534" font-size="19" fill="#52677a" font-weight="400" text-anchor="middle">KV 3</text>
+<path d="M 624 1553 V 1600" fill="none" stroke="#237354" stroke-width="2.5" marker-end="url(#arch-arrow-237354)" marker-start="url(#arch-arrow-237354)"/>
+<rect x="90" y="1704" width="138" height="113" rx="6" fill="#fff" stroke="#b8cbdb" stroke-width="1.5"/>
+<text x="159" y="1736" font-size="22" fill="#285d89" font-weight="700" text-anchor="middle">∥ GPU 4</text>
+<text x="159" y="1768" font-size="19" fill="#203348" font-weight="400" text-anchor="middle">Q 20～24</text>
+<text x="159" y="1798" font-size="19" fill="#52677a" font-weight="400" text-anchor="middle">KV 4</text>
+<path d="M 159 1672 V 1704" fill="none" stroke="#237354" stroke-width="2.5" marker-end="url(#arch-arrow-237354)" marker-start="url(#arch-arrow-237354)"/>
+<rect x="245" y="1704" width="138" height="113" rx="6" fill="#fff" stroke="#b8cbdb" stroke-width="1.5"/>
+<text x="314" y="1736" font-size="22" fill="#285d89" font-weight="700" text-anchor="middle">∥ GPU 5</text>
+<text x="314" y="1768" font-size="19" fill="#203348" font-weight="400" text-anchor="middle">Q 25～29</text>
+<text x="314" y="1798" font-size="19" fill="#52677a" font-weight="400" text-anchor="middle">KV 5</text>
+<path d="M 314 1672 V 1704" fill="none" stroke="#237354" stroke-width="2.5" marker-end="url(#arch-arrow-237354)" marker-start="url(#arch-arrow-237354)"/>
+<rect x="400" y="1704" width="138" height="113" rx="6" fill="#fff" stroke="#b8cbdb" stroke-width="1.5"/>
+<text x="469" y="1736" font-size="22" fill="#285d89" font-weight="700" text-anchor="middle">∥ GPU 6</text>
+<text x="469" y="1768" font-size="19" fill="#203348" font-weight="400" text-anchor="middle">Q 30～34</text>
+<text x="469" y="1798" font-size="19" fill="#52677a" font-weight="400" text-anchor="middle">KV 6</text>
+<path d="M 469 1672 V 1704" fill="none" stroke="#237354" stroke-width="2.5" marker-end="url(#arch-arrow-237354)" marker-start="url(#arch-arrow-237354)"/>
+<rect x="555" y="1704" width="138" height="113" rx="6" fill="#fff" stroke="#b8cbdb" stroke-width="1.5"/>
+<text x="624" y="1736" font-size="22" fill="#285d89" font-weight="700" text-anchor="middle">∥ GPU 7</text>
+<text x="624" y="1768" font-size="19" fill="#203348" font-weight="400" text-anchor="middle">Q 35～39</text>
+<text x="624" y="1798" font-size="19" fill="#52677a" font-weight="400" text-anchor="middle">KV 7</text>
+<path d="M 624 1672 V 1704" fill="none" stroke="#237354" stroke-width="2.5" marker-end="url(#arch-arrow-237354)" marker-start="url(#arch-arrow-237354)"/>
+<rect x="90" y="1600" width="603" height="72" rx="6" fill="#dceee4" stroke="#7da58d" stroke-width="1.5"/>
+<text x="392" y="1629" font-size="22" fill="#237354" font-weight="700" text-anchor="middle">⑥b NVLink + NVSwitch 归并各卡贡献</text>
+<text x="392" y="1656" font-size="19" fill="#237354" font-weight="400" text-anchor="middle">↔ 卡间通信；不把 All-Reduce 经 CPU 中转</text>
+<rect x="90" y="1861" width="603" height="233" rx="8" fill="#fff" stroke="#b8cbdb" stroke-width="1.5"/>
+<text x="108" y="1896" font-size="23" fill="#237354" font-weight="650" text-anchor="start">⑥ 每层先本地计算，再归并并继续</text>
+<text x="108" y="1934" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">⑥a ∥ 各卡从本卡 HBM 取权重和历史 KV，</text>
+<text x="108" y="1965" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">          计算自己的 Attention / FFN 分片。</text>
+<text x="108" y="1996" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">⑥b ↔ 输出投影、FFN Down 后归并贡献。</text>
+<text x="108" y="2027" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">⑥c 形成下一层隐藏状态，进入 Layer 1…31。</text>
+<text x="108" y="2058" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">每卡保存本卡权重和 KV；不是“一卡一层”。</text>
+<path d="M 392 2094 V 2139" fill="none" stroke="#237354" stroke-width="2.5" marker-end="url(#arch-arrow-237354)"/>
+<text x="412" y="2126" font-size="22" fill="#237354" font-weight="700" text-anchor="start">⑦</text>
+<rect x="90" y="2139" width="603" height="202" rx="8" fill="#fff" stroke="#b8cbdb" stroke-width="1.5"/>
+<text x="108" y="2174" font-size="23" fill="#237354" font-weight="650" text-anchor="start">⑦ 模型计算 Logits，再采样新 Token</text>
+<text x="108" y="2212" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">完成所有层后执行 Final Norm / LM Head。</text>
+<text x="108" y="2243" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">各卡计算词表分片，并交换采样所需信息。</text>
+<text x="108" y="2274" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">设备端可执行采样，返回所需 ID / 状态。</text>
+<text x="108" y="2305" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">例：A 的本轮输出为下一个 Token ID。</text>
+<rect x="90" y="2384" width="603" height="247" rx="8" fill="#fff" stroke="#b8cbdb" stroke-width="1.5"/>
+<text x="108" y="2419" font-size="23" fill="#285d89" font-weight="650" text-anchor="start">读右侧存储图时，区分两种关系</text>
+<text x="108" y="2457" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">↔ 是数据读写 / 缓存关系，不另编执行序号。</text>
+<text x="108" y="2488" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">Kernel 按需要将数据片段读入片上资源。</text>
+<text x="108" y="2519" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">例如先取一小块 Wq，再计算局部累加值；</text>
+<text x="108" y="2550" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">不是把整个模型和全部 KV 一起塞入寄存器。</text>
+<text x="108" y="2581" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">虚线表示“放大 GPU 0”，不是又加一张卡。</text>
+<text x="108" y="2612" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">其他 7 卡也有相同资源类别和独立 HBM。</text>
+<path d="M 228 1468 H 236 V 1400 H 735 V 1430 H 750" fill="none" stroke="#7b8e9c" stroke-width="2" stroke-dasharray="7 5"/>
+<rect x="750" y="1405" width="660" height="1270" rx="8" fill="#fff" stroke="#92b6a1" stroke-width="1.5"/>
+<text x="773" y="1445" font-size="25" fill="#237354" font-weight="700" text-anchor="start">展开 GPU 0：看“存什么”和“算什么”</text>
+<rect x="773" y="1469" width="614" height="772" rx="8" fill="#edf4fa" stroke="#aac1d6" stroke-width="1.5"/>
+<text x="795" y="1505" font-size="23" fill="#285d89" font-weight="650" text-anchor="start">SM × 108：下方展开单个 SM 的资源</text>
+<rect x="795" y="1530" width="570" height="140" rx="8" fill="#fff" stroke="#b8cbdb" stroke-width="1.5"/>
+<text x="813" y="1565" font-size="23" fill="#285d89" font-weight="650" text-anchor="start">Registers 保存线程私有的工作值</text>
+<text x="813" y="1603" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">例如：Token / 头 / 维度索引、内存地址、循环计数。</text>
+<text x="813" y="1634" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">也可保存矩阵乘加累加片段、Softmax 局部最大值</text>
+<text x="813" y="1665" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">与局部指数和；具体值由 Kernel 分配决定。</text>
+<rect x="795" y="1688" width="570" height="205" rx="8" fill="#fff" stroke="#b8cbdb" stroke-width="1.5"/>
+<text x="813" y="1723" font-size="23" fill="#285d89" font-weight="650" text-anchor="start">Shared Memory / L1 分别复用或缓存数据</text>
+<text x="813" y="1761" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">Shared Memory 由 Kernel 显式组织线程块共享数据。</text>
+<text x="813" y="1792" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">例：一块 Q/K/V、权重 tile、块内归约的中间值。</text>
+<text x="813" y="1823" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">L1 由硬件缓存部分访存数据；例：被访问的数据线，</text>
+<text x="813" y="1854" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">或寄存器溢出到 local memory 的临时值。</text>
+<text x="813" y="1885" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">两者每 SM 合计 192 KB，不全是可用 Shared Memory。</text>
+<rect x="795" y="1911" width="570" height="149" rx="8" fill="#fff" stroke="#b8cbdb" stroke-width="1.5"/>
+<text x="813" y="1946" font-size="23" fill="#285d89" font-weight="650" text-anchor="start">CUDA 通用执行单元负责计算，不是仓库</text>
+<text x="813" y="1984" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">它从寄存器读取操作数，并把运算结果写回。</text>
+<text x="813" y="2015" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">例：RMSNorm 中的平方 / 乘法、残差 x + o、</text>
+<text x="813" y="2046" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">SiLU 的逐元素运算；归约与特殊函数也需其他指令。</text>
+<rect x="795" y="2078" width="570" height="140" rx="8" fill="#fff" stroke="#b8cbdb" stroke-width="1.5"/>
+<text x="813" y="2113" font-size="23" fill="#285d89" font-weight="650" text-anchor="start">Tensor Cores × 4 / SM 执行矩阵乘加</text>
+<text x="813" y="2151" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">它使用 Kernel 准备的小矩阵片段来执行 D = A×B+C。</text>
+<text x="813" y="2182" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">例如 QKV 投影、FFN 的 BF16 矩阵乘加。</text>
+<text x="813" y="2213" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">它不是权重仓库，具体是否使用由 Kernel 决定。</text>
+<path d="M 1080 2241 V 2278" fill="none" stroke="#285d89" stroke-width="2.5" marker-end="url(#arch-arrow-285d89)" marker-start="url(#arch-arrow-285d89)"/>
+<text x="1100" y="2268" font-size="18" fill="#285d89" font-weight="650" text-anchor="start">↔ 数据读写</text>
+<rect x="773" y="2278" width="614" height="151" rx="8" fill="#eef4fa" stroke="#b8cbdb" stroke-width="1.5"/>
+<text x="791" y="2313" font-size="23" fill="#285d89" font-weight="650" text-anchor="start">L2 Cache · 40 MB 缓存各 SM 的访存数据</text>
+<text x="791" y="2351" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">例如：近期读取的 Wq 权重数据线、K/V 缓存数据线。</text>
+<text x="791" y="2382" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">其他 SM 再访问并命中时，可少读一次 HBM。</text>
+<text x="791" y="2413" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">硬件按策略缓存与替换；不保证完整权重或 KV 驻留。</text>
+<path d="M 1080 2429 V 2466" fill="none" stroke="#285d89" stroke-width="2.5" marker-end="url(#arch-arrow-285d89)" marker-start="url(#arch-arrow-285d89)"/>
+<text x="1100" y="2456" font-size="18" fill="#285d89" font-weight="650" text-anchor="start">↔ HBM 访问</text>
+<rect x="773" y="2466" width="614" height="185" rx="8" fill="#e6f2eb" stroke="#b8cbdb" stroke-width="1.5"/>
+<text x="791" y="2501" font-size="23" fill="#237354" font-weight="650" text-anchor="start">HBM2 · 40 GB / 1,555 GB/s</text>
+<text x="791" y="2539" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">HBM 保存本卡权重，例如 Wq [5120,640]。</text>
+<text x="791" y="2570" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">它也保存各层 KV；例如 A 的 Prefill 刚完成时，</text>
+<text x="791" y="2601" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">每层 K、V 各有 [1024,1,128]（本卡逻辑视图）。</text>
+<text x="791" y="2632" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">它还保存运行时张量、工作空间和执行相关资源。</text>
+<text x="70" y="2715" font-size="21" fill="#203348" font-weight="400" text-anchor="start">图中的片上数据都是可能出现的示例，不表示所有 Kernel 都采用同一套布局或缓存路径。</text>
+<text x="70" y="2750" font-size="20" fill="#203348" font-weight="400" text-anchor="start">拓扑假设：HGX / DGX 类 NVSwitch 系统；8 张 A100 本身不保证存在 NVSwitch，PCIe 路径也依主机拓扑。</text>
+<rect x="40" y="2820" width="1400" height="207" rx="8" fill="#fff" stroke="#b5ccdf" stroke-width="1.5"/>
+<text x="70" y="2862" font-size="26" fill="#285d89" font-weight="700" text-anchor="start">按编号走一遍，再回到上图看每个框</text>
+<text x="70" y="2904" font-size="22" fill="#203348" font-weight="400" text-anchor="start">① 接收与分词 → ② 调度 → ③ 准备输入 → ④ CUDA 提交 / 主机传输 → ⑤ ∥ 8 卡执行</text>
+<text x="70" y="2943" font-size="22" fill="#203348" font-weight="400" text-anchor="start">⑥ 各层本地计算与跨卡归并 → ⑦ Logits 与采样 → ⑧ 所需结果回传 → ⑨ CPU 解码并返回</text>
+<text x="70" y="2986" font-size="20" fill="#52677a" font-weight="400" text-anchor="start">若请求尚未结束：下一轮从 ② 再调度；在 CPU / GPU 上可以重叠工作，箭头只规定必要的逻辑依赖。</text>
+</svg></div>
+      <figcaption>职责与拓扑示意，非芯片布图或逐时钟执行轨迹。CPU → GPU 的提交不等于每个 Kernel 都要传输全部输入；结果回传也不表示每步都同步。编号箭头表示逻辑依赖，∥ 表示多卡可并行参与，↔ 表示双向读写；不同层次的箭头不混作同一条串行流水线。PCIe 的约 31.5 GB/s 是 Gen4 ×16 单向理论值，具体缓存路径、Kernel 融合及采样实现依配置而定。存储与执行术语可参见 <a href="https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html" target="_blank" rel="noopener noreferrer">NVIDIA CUDA 编程指南</a>；软件边界参考 <a href="https://docs.vllm.ai/en/latest/design/arch_overview" target="_blank" rel="noopener noreferrer">vLLM 架构文档</a>（latest 会更新）；A100 规格见后文 <a href="#hardware">硬件映射</a>与 <a href="#references">NVIDIA 官方资料</a>。</figcaption>
+    </figure>
+  </div>
+</section>
+<div class="workspace">
+  <nav class="toc" aria-label="文章目录">
+    <h2>阅读目录</h2>
+    <a href="#overview" aria-current="location">流程总览</a>
+    <a href="#chapter-1">1.1 示例与边界</a>
+    <a href="#chapter-2">1.2 权重与初始化</a>
+    <a href="#scheduler">请求与调度</a>
+    <a href="#chapter-3">1.3 Prefill 输入</a>
+    <a href="#chapter-4">1.4 单层计算</a>
+    <a href="#chapter-5">1.5 首 Token</a>
+    <a href="#chapter-6">1.6 Decode 循环</a>
+    <a href="#chapter-7">1.7 KV Cache</a>
+    <a href="#hardware">A100 硬件映射</a>
+    <div class="toc-extra"><a href="#concepts">概念与公式</a><a href="#references">官方资料与版本</a><a href="#top" id="back-top">回到顶部</a></div>
+  </nav>
+  <main id="content">
+    <section class="chapter" id="overview" aria-labelledby="overview-title">
+      <h2 id="overview-title">先看完整的一次生成</h2>
+      <p class="lead">Prefill 为输入建立上下文，并在末尾采样出第一个新 Token；Decode 再把这个新 Token 作为输入，逐轮生成后续 Token。</p>
+      <figure>
+        <div class="flow" role="img" aria-label="请求经分词和调度后执行 Prefill，采样首 Token，再反复执行 Decode 与采样，直到满足停止条件。">
+          <div class="flow-line">
+            <div class="flow-node"><strong>请求进入</strong><span>模板 · 分词</span></div><span class="connector" aria-hidden="true">→</span>
+            <div class="flow-node"><strong>引擎调度</strong><span>批次 · KV 块</span></div><span class="connector" aria-hidden="true">→</span>
+            <div class="flow-node prefill-node"><strong>Prefill</strong><span>计算输入上下文</span></div><span class="connector" aria-hidden="true">→</span>
+            <div class="flow-node"><strong>首 Token</strong><span>LM Head · 采样</span></div>
+          </div>
+          <div class="flow-return">后续每轮：调度 → <strong style="color:var(--orange)">Decode 新 Token</strong> → LM Head 与采样 → 检查停止条件 → 流式输出</div>
+        </div>
+        <figcaption>这是单请求的逻辑流程。实际执行时，vLLM 会把多个请求的待计算 Token 组成批次；长 Prefill 还可以拆成多个调度步骤。</figcaption>
+      </figure>
+      <div class="lanes">
+        <div class="lane"><div class="lane-title">vLLM 引擎</div><div class="lane-body">决定本轮算哪些请求、多少 Token，以及使用哪些 KV Cache 块。</div></div>
+        <div class="lane"><div class="lane-title">模型计算</div><div class="lane-body">Embedding → 多层 Attention / FFN → Final Norm → LM Head → 采样。</div></div>
+        <div class="lane"><div class="lane-title">A100 执行</div><div class="lane-body">SM 执行 Kernel，片上存储复用数据，HBM 保存权重与 KV，卡间互联承载 TP 通信。</div></div>
+      </div>
+      <p class="chapter-footer">第一次阅读建议按目录顺序；只查形状可直接看“单层计算”，只查显存可跳到“KV Cache”。</p>
+    </section>
+
+    <section class="chapter" id="chapter-1" aria-labelledby="config-title">
+      <h2 id="config-title">1.1 示例参数与适用边界</h2>
+      <p>下面使用一组自洽的<strong>教学模型参数</strong>。它们没有绑定到一个已核验的具体模型仓库；实际部署应以模型的 <code>config.json</code>、权重和 vLLM 版本为准。</p>
+      <div class="table-wrap"><table><caption>本页所有计算共用这一组参数</caption><thead><tr><th>参数</th><th>示例取值</th><th>解释</th></tr></thead><tbody>
+        <tr><td>GPU 与拓扑</td><td>8 × A100 40 GB SXM4</td><td>假设采用 HGX / DGX 类 NVLink + NVSwitch 互联</td></tr>
+        <tr><td>并行策略</td><td>TP = 8，PP = 1</td><td>8 卡协作计算每一层，不是每卡独占几层</td></tr>
+        <tr><td>Transformer 层数</td><td>32</td><td>Layer 0～31</td></tr>
+        <tr><td>输入长度</td><td>1024 Token</td><td>已完成模板处理和分词的总长度</td></tr>
+        <tr><td>隐藏维度</td><td>5120</td><td>每个 Token 的隐藏状态有 5120 个分量</td></tr>
+        <tr><td>Q / KV 头数</td><td>40 / 8</td><td>GQA：每 5 个 Q 头共享 1 个 K 头和 1 个 V 头</td></tr>
+        <tr><td>每头维度</td><td>128</td><td>40 × 128 = 5120</td></tr>
+        <tr><td>FFN 中间维度</td><td>27648</td><td>本页采用 SwiGLU</td></tr>
+        <tr><td>词表大小</td><td>152064</td><td>教学中每卡分配 19008 个词表位置</td></tr>
+        <tr><td>数值与注意力</td><td>BF16，因果全注意力</td><td>Pre-Norm、RMSNorm、RoPE；不含量化、MoE、推测解码与滑动窗口</td></tr>
+      </tbody></table></div>
+      <div class="note"><strong>如何理解本页形状</strong><p>统一写成 <code>X × W</code> 的数学约定；框架中的权重存储可能转置或打包。除特别说明外，形状是单请求的逻辑视图，不是 Kernel 的精确物理布局。RMSNorm 权重在常规 TP 下复制；KV 头数与 TP 相等，因此每卡恰好保存 1 个 KV 头。</p></div>
+      <p class="small">调度章节以 vLLM V1 的公开机制说明；版本基线与资料范围见文末，不把某一后端的 Kernel 或通信实现当成通用规则。</p>
+    </section>
+
+    <section class="chapter" id="chapter-2" aria-labelledby="weights-title">
+      <h2 id="weights-title">1.2 初始化与加载权重</h2>
+      <p>引擎启动时建立模型执行器和 TP 通信组，加载各卡需要的权重，并按配置准备 KV Cache 池及运行时资源。适用配置下还会预热并捕获 CUDA Graph，供后续重放。</p>
+      <figure>
+        <div class="rank-array">
+          <div class="rank"><b>GPU 0</b><span>Q 头 0～4<br>KV 头 0</span></div><div class="rank"><b>GPU 1</b><span>Q 头 5～9<br>KV 头 1</span></div><div class="rank"><b>GPU 2</b><span>Q 头 10～14<br>KV 头 2</span></div><div class="rank"><b>GPU 3</b><span>Q 头 15～19<br>KV 头 3</span></div>
+          <div class="rank"><b>GPU 4</b><span>Q 头 20～24<br>KV 头 4</span></div><div class="rank"><b>GPU 5</b><span>Q 头 25～29<br>KV 头 5</span></div><div class="rank"><b>GPU 6</b><span>Q 头 30～34<br>KV 头 6</span></div><div class="rank"><b>GPU 7</b><span>Q 头 35～39<br>KV 头 7</span></div>
+        </div>
+        <figcaption>每张卡都有 Layer 0～31 的对应分片。头编号表示本例中的逻辑分配，具体权重可能融合、重排或打包。</figcaption>
+      </figure>
+      <div class="table-wrap"><table><caption>GPU 0 每层的权重分片；其他卡形状相同、数值和负责范围不同</caption><thead><tr><th>权重</th><th>完整数学形状</th><th>GPU 0 分片</th></tr></thead><tbody>
+        <tr><td>Wq</td><td>[5120,5120]</td><td>[5120,640]</td></tr><tr><td>Wk / Wv</td><td>各 [5120,1024]</td><td>各 [5120,128]</td></tr><tr><td>Wo</td><td>[5120,5120]</td><td>[640,5120]</td></tr>
+        <tr><td>Wgate / Wup</td><td>各 [5120,27648]</td><td>各 [5120,3456]</td></tr><tr><td>Wdown</td><td>[27648,5120]</td><td>[3456,5120]</td></tr>
+      </tbody></table></div>
+      <p>每层有自己的一套权重。Embedding、Final RMSNorm 和 LM Head 也需要模型权重；Embedding 与 LM Head 是否共享参数由模型决定。</p>
+      <div class="note"><strong>常驻不等于一直待在片上。</strong> 本例假设权重常驻各卡 HBM、不启用 CPU offload。计算时再把需要的片段搬到片上资源；整套模型权重不会常驻 L1、Shared Memory 或寄存器。</div>
+      <p class="mapping"><b>硬件对应</b><span>HBM 存权重分片；SM 在各轮前向计算中重复读取和使用这些权重。</span></p>
+    </section>
+
+    <section class="chapter" id="scheduler" aria-labelledby="scheduler-title">
+      <h2 id="scheduler-title">请求进入后，vLLM 先决定本轮算什么</h2>
+      <h3 id="api-rehearsal">先预演：三个用户同时发来问题</h3>
+      <p>假设同一个模型服务先后收到 A、B、C 三个独立请求，调度开始时它们都已在队列中。它们来自三个用户，不是同一段多轮对话；下文始终用这三个名字追踪每个请求。</p>
+      <div class="table-wrap"><table><caption>三个问题都带有背景材料；长度是假设的完整输入 Token 数</caption><thead><tr><th>请求</th><th>用户的问题</th><th>输入 Token 数</th></tr></thead><tbody>
+        <tr><td>请求 A</td><td>请结合这份 Kubernetes 故障日志，分析 Pod 一直 Pending 的原因，并给出排查顺序。</td><td>1024</td></tr>
+        <tr><td>请求 B</td><td>请阅读这份 MySQL 慢查询记录和表结构，找出性能瓶颈，并提出索引优化建议。</td><td>2028</td></tr>
+        <tr><td>请求 C</td><td>请对照这份 vLLM 部署配置和压测报告，分析首 Token 延迟偏高的原因，并给出调优步骤。</td><td>3052</td></tr>
+      </tbody></table></div>
+      <div class="note"><strong>1024、2028、3052 是教学假设，不是下面短句的真实分词结果。</strong><p>长度包括背景材料、问题、聊天模板和特殊 Token。代码里的“背景材料”是占位内容；直接发送这些短示例不会自动得到指定长度。实际应按所用模型的 Tokenizer 核算，非流式响应中的 <code>usage.prompt_tokens</code> 可用于对照；<code>max_tokens</code> 限制的是输出长度，不会把输入补齐。</p></div>
+      <h3>三个 API 请求长什么样？</h3>
+      <p>下面是 Bash / Linux 终端中的 <code>curl</code> 示例。假设 vLLM 已在本机 8000 端口提供 Chat API，将 <code>your-served-model</code> 替换为实际服务的模型名，并使用该模型的聊天模板。为便于查看完整响应和 Token 用量，示例采用 <code>stream: false</code>；改为流式返回不会取消引擎内部的逐轮调度。</p>
+      <p class="small">要观察并发，应在三个终端分别发送，或用并发客户端发起；在一个终端逐条等待返回后再发送，会变成顺序请求。本页只做预演，没有实际调用服务。</p>
+      <details open><summary>请求 A：Pod 为什么一直 Pending？假设输入 1024 Token</summary>
+        <pre><code class="api-demo" data-request="A">curl http://localhost:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "your-served-model",
+    "messages": [{
+      "role": "user",
+      "content": "背景材料：这里替换为 Kubernetes 事件、Pod 描述和资源配置。问题：请分析 Pod 一直 Pending 的原因，并给出排查顺序。"
+    }],
+    "max_tokens": 64,
+    "temperature": 0,
+    "stream": false
+  }'</code></pre>
+      </details>
+      <details><summary>请求 B：慢查询如何优化？假设输入 2028 Token</summary>
+        <pre><code class="api-demo" data-request="B">curl http://localhost:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "your-served-model",
+    "messages": [{
+      "role": "user",
+      "content": "背景材料：这里替换为 MySQL 慢查询记录、执行计划和表结构。问题：请找出性能瓶颈，并提出索引优化建议。"
+    }],
+    "max_tokens": 64,
+    "temperature": 0,
+    "stream": false
+  }'</code></pre>
+      </details>
+      <details><summary>请求 C：首 Token 延迟为什么高？假设输入 3052 Token</summary>
+        <pre><code class="api-demo" data-request="C">curl http://localhost:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "your-served-model",
+    "messages": [{
+      "role": "user",
+      "content": "背景材料：这里替换为 vLLM 部署配置、请求统计和压测报告。问题：请分析首 Token 延迟偏高的原因，并给出调优步骤。"
+    }],
+    "max_tokens": 64,
+    "temperature": 0,
+    "stream": false
+  }'</code></pre>
+      </details>
+      <p class="small">若服务启用了 API Key，还需附上实际配置的 Authorization 请求头。接口与聊天模板要求参见 <a href="https://docs.vllm.ai/en/v0.10.2/serving/openai_compatible_server.html" target="_blank" rel="noopener noreferrer">vLLM v0.10.2 Chat API 文档</a>。请求示例本身不配置 TP、GPU 数量或调度预算，这些属于服务端配置。</p>
+      <h3>带着 A、B、C 走一遍引擎入口</h3>
+      <ol>
+        <li><strong>处理输入。</strong> 聊天请求按模型模板组织消息，再分词并校验长度、采样参数等；直接输入 Token ID 的接口可省去分词。</li>
+        <li><strong>进入调度队列。</strong> 调度器依据可用 KV 空间、运行中的请求和本轮 Token 预算选择工作。</li>
+        <li><strong>查前缀、分配 KV 块。</strong> 启用前缀缓存时，可复用命中的已计算前缀；为后续 Token 准备缓存位置与块表。</li>
+        <li><strong>组织模型执行。</strong> 将本轮待计算 Token、位置及注意力元数据交给执行器，由 GPU Kernel 或适用的 CUDA Graph 执行。</li>
+        <li><strong>消费结果。</strong> 对需要生成的位置采样，更新请求状态；有可输出的文本时返回，未完成请求继续参加后续调度。</li>
+      </ol>
+      <h3>连续批处理：每轮参与者可以变化</h3>
+      <p>一个请求完成后，新的请求可以加入后续批次，不必等同批所有请求结束。在 Chunked Prefill 配置下，长输入可以拆块，Prefill Token 与其他请求的 Decode Token 也可以在同一轮执行。</p>
+      <div class="note green"><strong>下面给一条能逐轮核算的示意轨迹。</strong><p>假设每轮 Token 预算为 2048，先安排 Decode，再按 A → B → C 安排未完成的 Prefill；没有前缀命中、抢占或新请求，KV 空间足够，允许表中所示的 Prefill 分块并发，且四轮内没有请求提前结束。此处只是明确选择了一组教学规则，不是实际默认配置或保证可复现的调度日志。</p></div>
+      <div class="table-wrap"><table id="schedule-demo"><caption>每个数都是本轮参与模型计算的 Token 数；“—”表示未参加</caption><thead><tr><th>轮次</th><th>请求 A<br>输入 1024</th><th>请求 B<br>输入 2028</th><th>请求 C<br>输入 3052</th><th>本轮合计</th></tr></thead><tbody>
+        <tr><td>第 1 轮</td><td>Prefill 1024<br>输入处理完，采样首 Token</td><td>Prefill 1024<br>还剩 1004</td><td>—</td><td>2048</td></tr>
+        <tr><td>第 2 轮</td><td>Decode 1<br>输入上轮首 Token</td><td>Prefill 1004<br>输入处理完，采样首 Token</td><td>Prefill 1043<br>还剩 2009</td><td>2048</td></tr>
+        <tr><td>第 3 轮</td><td>Decode 1</td><td>Decode 1<br>输入上轮首 Token</td><td>Prefill 2009<br>输入处理完，采样首 Token</td><td>2011</td></tr>
+        <tr><td>第 4 轮</td><td>Decode 1</td><td>Decode 1</td><td>Decode 1<br>输入上轮首 Token</td><td>3</td></tr>
+      </tbody></table></div>
+      <p><strong>看第 2 轮：</strong>A 已经开始生成回答，B 仍在补完输入，C 刚开始处理输入。三者可共同贡献本轮的 <code>1 + 1004 + 1043 = 2048</code> 个待计算 Token；它们各自使用自己的位置、因果边界和 KV 映射，不会把三个用户的上下文混成一段文本。</p>
+      <p><strong>再看第 3 轮：</strong>C 只剩 2009 个输入 Token，A、B 各做 1 个 Decode，所以实际使用 2011 的预算。2048 是上限，不是每轮必须补齐的固定长度；采样出的新 Token 也不在这一轮额外占一次输入计算额度，它在后续轮次被喂回模型时才计入。</p>
+      <div class="note">表中的“采样首 Token”是引擎内部进度。因为 API 示例使用 <code>stream: false</code>，客户端会等待整个请求结束才收到响应；若启用流式输出，则有可输出文本时可以提前返回。</div>
+      <h3>后面的张量形状，该跟踪哪一个请求？</h3>
+      <p>从 1.3 开始，正文继续<strong>放大请求 A</strong>，因此仍写 <code>[1024,5120]</code>；B、C 使用相同计算规则，只需替换输入位置数。分块执行时还要区分“本轮新输入数”与“此前已缓存的位置数”。</p>
+      <div class="table-wrap"><table><caption>把三个请求接到后文的单层计算与 KV 数据量公式</caption><thead><tr><th>请求</th><th>完整输入的逻辑 X</th><th>Prefill 完成后的有效 KV / 单卡</th></tr></thead><tbody>
+        <tr><td>A</td><td>[1024,5120]</td><td>16 MiB</td></tr><tr><td>B</td><td>[2028,5120]</td><td>31.6875 MiB</td></tr><tr><td>C</td><td>[3052,5120]</td><td>47.6875 MiB</td></tr>
+      </tbody></table></div>
+      <p class="small">KV 数值均为本例 32 层、每卡 1 个 KV 头、头维度 128、BF16，只计各请求输入的有效 K/V，不含后续输出位置与分配开销。详见 <a href="#chapter-7">1.7 KV Cache</a>。</p>
+      <p>例如，第 2 轮的 C 只有 <code>X [1043,5120]</code>；第 3 轮只为剩余 2009 个输入位置计算新 Q/K/V，并使用已缓存的前 1043 个位置。尚未处理到输入末尾的 Prefill 分块不会直接产生用户可见的首 Token。</p>
+      <div class="note">vLLM V1 的版本化优化文档说明了优先处理 Decode、再用剩余 Token 预算安排 Prefill 的 Chunked Prefill 策略。默认值与细节可能随版本变化，不能把本例当成任意版本的逐函数调用轨迹。<a href="#ref-scheduling">查看版本基线</a>。</div>
+    </section>
+
+    <section class="chapter prefill" id="chapter-3" aria-labelledby="prefill-title">
+      <h2 id="prefill-title">1.3 Prefill：输入上下文</h2>
+      <p>现在放大上文的<strong>请求 A</strong>：输入已经转换为 1024 个 Token ID，且没有前缀缓存命中。通过 Embedding 查表，得到每个 Token 的隐藏向量：</p>
+      <div class="equation">Token IDs：[1024]
+X₀ = Embedding(Token IDs)：[1024,5120]</div>
+      <p>本例的常规 TP 路径中，每卡在进入本层计算时可使用相同逻辑隐藏状态。输入 Embedding 自身也可采用词表并行，并在分片查表后归并结果。</p>
+      <p>随后 8 卡一起执行 Layer 0，再执行 Layer 1，直到 Layer 31。层与层之间传递隐藏状态；每层的 K/V 分别写入该层自己的缓存。</p>
+      <div class="note green"><strong>Prefill 同时处理多个输入位置，但仍是因果注意力。</strong> 位置 t 只能关注位置 0～t。1024 个位置可以并行计算，不代表它们能读取未来位置。</div>
+      <p class="mapping"><b>硬件对应</b><span>Embedding 与中间张量占用 HBM；投影和 FFN 的较大矩阵运算可利用 A100 Tensor Cores，具体取决于后端与形状。</span></p>
+    </section>
+
+    <section class="chapter prefill" id="chapter-4" aria-labelledby="layer-title">
+      <h2 id="layer-title">1.4 展开 Layer 0：看 GPU 0 算什么</h2>
+      <p>每张卡负责 5 个 Q 头、1 个 K 头和 1 个 V 头。以下省略偏置等模型差异，使用未量化 SwiGLU、RMSNorm 与 RoPE 的示例路径。</p>
+      <div class="step" id="qkv">
+        <h3>第一步：RMSNorm、QKV 投影与 RoPE</h3>
+        <div class="equation">H = RMSNorm(X₀)                         [1024,5120]
+Q₀ = H × Wq₀：[1024,5120] × [5120,640] → [1024,640]
+K₀ = H × Wk₀：[1024,5120] × [5120,128] → [1024,128]
+V₀ = H × Wv₀：[1024,5120] × [5120,128] → [1024,128]</div>
+        <p>按头理解，Q₀ 为 <code>[1024,5,128]</code>，K₀ / V₀ 各为 <code>[1024,1,128]</code>。再按 Token 的位置对 Q、K 应用 RoPE，V 不做这一步位置旋转；本例缓存中的 K 是旋转后的 K。</p>
+        <div class="note green"><strong>这里无需先拼接 8 卡的 Q/K/V。</strong> 每卡已经持有本地 5 个 Q 头需要的那组 K/V，可以直接计算局部注意力。完整 Q/K/V 形状只用来说明逻辑模型；它不代表发生了一次跨卡 All-Gather。</div>
+      </div>
+      <div class="step" id="attention">
+        <h3>第二步：5 个 Q 头分别计算因果注意力</h3>
+        <p>GPU 0 的每个 Q 头都使用它负责的同一个 K 头和 V 头。以下 i 表示本卡的一个 Q 头，K₀、V₀ 在公式中省略了长度为 1 的头维。</p>
+        <div class="equation">Sᵢ = Qᵢ × K₀ᵀ / √128 + M             [1024,1024]
+Pᵢ = softmax(Sᵢ, 按 Key 位置归一化)    [1024,1024]
+Aᵢ = Pᵢ × V₀                         [1024,128]
+A₀ = concat(A₀号头, …, A₄号头)         [1024,640]</div>
+        <p>因果掩码 M 在允许关注的位置为 0，在未来位置为 −∞。Softmax 对每个 Query 的可见 Key 位置归一化，每一行的注意力权重和为 1；不是把隐藏特征整体变成概率。</p>
+        <div class="note">这些是<strong>数学上的中间形状</strong>。融合或分块的注意力实现可以避免把完整的分数、概率矩阵物化到 HBM，不能据此计算真实峰值显存。</div>
+        <p>本层新的 K/V 在该层 Attention 执行路径中写入缓存，并供注意力使用。写缓存与计算的具体调用顺序、融合方式由后端决定；这里不把写缓存固定为 Softmax 之后的独立 Kernel。</p>
+      </div>
+      <div class="step" id="output-projection">
+        <h3>第三步：输出投影、跨卡求和与残差</h3>
+        <div class="equation">O₀ = A₀ × Wo₀：[1024,640] × [640,5120] → [1024,5120]
+O = Σᵣ Oᵣ，r = 0…7                    [1024,5120]
+R₀ = X₀ + O                           [1024,5120]</div>
+        <p>各卡的 Oᵣ 形状都为 <code>[1024,5120]</code>，但只是部分输入通道对结果的贡献。TP All-Reduce <strong>求和</strong>后，各卡得到完整结果；它不是沿维度拼接。残差使用归一化前的 X₀。</p>
+        <p class="mapping"><b>硬件对应</b><span>本地投影由 GPU 执行；跨卡求和经互联完成。逻辑上是 All-Reduce，底层可能使用 NCCL 或 vLLM 的专用通信实现，取决于配置。</span></p>
+      </div>
+      <div class="step" id="ffn">
+        <h3>第四步：SwiGLU FFN 与第二条残差</h3>
+        <p>中间维度分为 8 份：<code>27648 / 8 = 3456</code>。GPU 0 持有自己的 Gate、Up 和 Down 权重分片。</p>
+        <div class="equation">Hf = RMSNorm(R₀)                         [1024,5120]
+Gate₀ = Hf × Wgate₀                      [1024,3456]
+Up₀   = Hf × Wup₀                        [1024,3456]
+Z₀ = SiLU(Gate₀) ⊙ Up₀                   [1024,3456]
+D₀ = Z₀ × Wdown₀
+   = [1024,3456] × [3456,5120]            [1024,5120]
+D = Σᵣ Dᵣ，r = 0…7                       [1024,5120]
+X₁ = R₀ + D                             [1024,5120]</div>
+        <p><code>⊙</code> 表示逐元素相乘，<code>SiLU(x) = x · sigmoid(x)</code>。Gate / Up 与激活可以在本地完成；Down 投影后归并跨卡贡献。</p>
+        <div class="note"><strong>Wdown 的本卡分片是 [3456,5120]。</strong> 完整权重 [27648,5120] 用于解释完整模型，不能直接与本地 [1024,3456] 相乘。</div>
+      </div>
+      <p class="chapter-footer">Layer 0 输出 X₁，再交给 Layer 1。同样的计算结构重复到 Layer 31；本例常规路径每层有 Attention 输出与 FFN 输出两处 TP 求和，具体融合和通信优化依实现而定。</p>
+    </section>
+
+    <section class="chapter prefill" id="chapter-5" aria-labelledby="first-token-title">
+      <h2 id="first-token-title">1.5 最后一层之后：生成首 Token</h2>
+      <h3>取最后一个输入位置的隐藏状态</h3>
+      <p>32 层结束得到 <code>X₃₂ [1024,5120]</code>。本例再做 Final RMSNorm；普通下一 Token 生成只需要输入末尾位置的隐藏状态。</p>
+      <div class="equation">Hfinal = RMSNorm(X₃₂)             [1024,5120]
+h = Hfinal[1023:1024, :]           [1,5120]</div>
+      <p><strong>h 是隐藏向量，不是 Token ID。</strong> 位置 1023 是最后一个输入位置的下标。实际执行可以先选取需要的位置，再只对它们计算 Norm 或 Logits，避免不必要的工作。</p>
+      <h3>LM Head 把隐藏向量映射为词表分数</h3>
+      <div class="equation">完整 WLM                              [5120,152064]
+Logits = h × WLM                       [1,152064]
+
+词表并行的单卡教学形状：
+WLMᵣ                                  [5120,19008]
+Logitsᵣ = h × WLMᵣ                     [1,19008]</div>
+      <p>本例将词表等分，GPU r 负责位置 <code>19008 × r</code> 到 <code>19008 × (r+1) − 1</code>。各卡局部分数需要按采样实现交换或汇总信息，逻辑上对应完整词表上的选择。</p>
+      <div class="note">真实 vLLM 可能为对齐给词表补齐位置，或采用特定的 Logits 收集、采样方式。因此每卡 19008 是本页的逻辑切分，不承诺所有版本都使用这一物理权重尺寸，也不把 Logits 的收集写成求和。</div>
+      <h3>采样得到 Token ID</h3>
+      <p>Logits 是未归一化分数。贪心选择可直接取 Argmax；随机采样根据 Temperature、Top-K、Top-P 等策略处理分数或概率后选择 Token。</p>
+      <div class="table-wrap"><table><caption>Temperature = 1、未做过滤的四候选教学示例</caption><thead><tr><th>候选 Token</th><th>Logit</th><th>Softmax 概率（约）</th></tr></thead><tbody><tr><td>我</td><td>1</td><td>8.7%</td></tr><tr><td>是</td><td>3</td><td>64.4%</td></tr><tr><td>AI</td><td>2</td><td>23.7%</td></tr><tr><td>你</td><td>0</td><td>3.2%</td></tr></tbody></table></div>
+      <p>假设采样得到 Token ID <code>12345</code>，记这个新 Token 为 <code>T1024</code>。经过增量解码，有可输出的文本时即可流式返回；一个 Token 不一定独立对应一个完整汉字或可见片段。</p>
+      <div class="note green"><strong>此时缓存通常只包含 1024 个输入 Token 的 K/V。</strong> 刚采样出的 T1024 还没有作为输入经过模型；它的 K/V 在下一轮处理它时才产生。这里所说“Prefill 生成首 Token”，包含输入末尾的 Logits 与采样步骤。</div>
+    </section>
+
+    <section class="chapter decode" id="chapter-6" aria-labelledby="decode-title">
+      <h2 id="decode-title">1.6 Decode：输入上一个新 Token，预测下一个</h2>
+      <p>现在将 T1024 作为本轮输入，目标是生成 T1025。只计算新位置的 Q/K/V；历史 K/V 直接从缓存读取。</p>
+      <div class="table-wrap"><table><caption>GPU 0、Layer 0 的单请求逻辑形状</caption><thead><tr><th>阶段</th><th>本轮结果</th></tr></thead><tbody>
+        <tr><td>Embedding / RMSNorm</td><td>输入隐藏状态 [1,5120]</td></tr><tr><td>QKV 投影</td><td>Q [1,640]；新 K / V 各 [1,128]</td></tr><tr><td>RoPE</td><td>Q、K 使用新位置 1024 的位置编码</td></tr><tr><td>历史与当前 K/V</td><td>1024 个历史位置 + 当前新位置 → 1025 个位置</td></tr><tr><td>每个 Q 头的 Attention</td><td>[1,128] × [128,1025] → [1,1025]；再乘 V → [1,128]</td></tr><tr><td>本卡 5 头合并</td><td>[1,640]</td></tr><tr><td>Wo 投影与 TP 求和</td><td>各卡贡献 [1,5120]，求和后做残差</td></tr><tr><td>SwiGLU FFN</td><td>Gate / Up / Z 各 [1,3456]；Down 后 [1,5120]，TP 求和并做残差</td></tr>
+      </tbody></table></div>
+      <p>当前 Token 可以关注历史位置和自身。缓存的“追加”是逻辑说法：vLLM 按块与槽位写入，不必每轮创建一个更大的连续数组并复制全部历史。</p>
+      <h3>把一轮 Decode 走完</h3>
+      <ol>
+        <li>依次完成 Layer 0～31。每层读取自己那一层的历史 K/V，并纳入当前 Token 的 K/V。</li>
+        <li>做 Final RMSNorm 和 LM Head，得到预测 T1025 的 Logits。</li>
+        <li>按策略采样 T1025，检查 EOS、停止串、输出长度等适用条件，并返回可输出内容。</li>
+        <li>若尚未结束，下一轮把 T1025 作为输入。此时每层已有 1025 个位置的 K/V，再处理它后变成 1026 个。</li>
+      </ol>
+      <div class="note orange"><strong>“每次只算一个 Token”限定为单请求、普通自回归 Decode。</strong> 一批可同时有多个请求；推测解码、特殊模型或其他执行策略可能一次处理多个位置，不在本页示例范围内。</div>
+      <p class="mapping"><b>硬件对应</b><span>小批量 Decode 常受权重、KV 读取及通信开销影响；Prefill 常有更高计算密度。但瓶颈仍取决于批量、上下文长度、后端和配置，不能仅用阶段名称断定。</span></p>
+    </section>
+
+    <section class="chapter" id="chapter-7" aria-labelledby="cache-title">
+      <h2 id="cache-title">1.7 KV Cache：保存什么，增长多少</h2>
+      <p>每层保存自己的 K/V；跨层通过隐藏状态传递信息，不互相读取另一层的 KV。GPU 0 在 Prefill 完成时的逻辑视图如下：</p>
+      <pre><code>GPU 0 / HBM
+├─ Layer 0  ：K [1024,1,128]，V [1024,1,128]
+├─ Layer 1  ：K [1024,1,128]，V [1024,1,128]
+├─ …
+└─ Layer 31 ：K [1024,1,128]，V [1024,1,128]
+              Token 数 / 本卡 KV 头数 / 头维度</code></pre>
+      <h3>单请求、单卡的有效 K/V 数据量</h3>
+      <div class="equation">层数 × Token 数 × 本卡 KV 头数 × 头维度 × K/V × 字节数
+32 × 1024 × 1 × 128 × 2 × 2
+= 16,777,216 Bytes = 16 MiB</div>
+      <p>8 卡合计为 128 MiB；每新增一个已计算 Token，单卡 32 层有效 K/V 增加 16 KiB。这里采用 BF16 KV，每个元素占 2 字节。</p>
+      <div class="note">上述是该请求的<strong>有效 K/V 负载</strong>，不等于引擎预留的 KV 池，也不是进程总显存。实际还要考虑块容量取整、共享块、缓存元数据、权重、运行时张量与工作空间。</div>
+      <h3>逻辑序列与物理块表</h3>
+      <p>vLLM 将 KV 按块管理，块表把逻辑位置关联到设备中的缓存块；具体布局由模型和 Attention 后端决定。“KV 块”与 CUDA 的线程块是两个不同概念。</p>
+      <pre><code>逻辑位置：  0 … B−1  |  B … 2B−1  |  …
+逻辑 KV 块：    0     |      1      |  …
+块表映射：      ↓            ↓
+物理块编号：    7           23        …
+
+B 为配置及后端支持的块大小；本图仅说明映射关系。</code></pre>
+      <h3>第二次提问，能否直接从 1024 变成 1080？</h3>
+      <p>只有在<strong>前 1024 个 Token 完全匹配且其缓存可复用</strong>、后面确实只追加 56 个 Token 的简化情形下，处理完追加内容后逻辑长度才是 1080。前缀匹配还受块粒度、缓存是否仍存在及配置影响。</p>
+      <p>正常多轮聊天还会带上上一轮回答、角色标记、聊天模板和本轮问题，应重新统计实际输入 Token。API 的“会话”也不等于持续占有同一块 GPU 缓存。</p>
+      <h3>请求结束以后</h3>
+      <p>请求结束后，引擎释放它对 KV 块的占用。启用前缀缓存时，符合条件的已计算块可以继续保留供后续匹配复用，直到被回收；不能假设每次结束都立即擦除数据，也不能假设历史永久保留。缓存压力下的抢占、重算等行为依引擎版本和配置而定。</p>
+    </section>
+
+    <section class="chapter" id="hardware" aria-labelledby="hardware-title">
+      <h2 id="hardware-title">把计算放回 A100 的硬件层级</h2>
+      <p>本页采用 A100 40 GB SXM4 的已启用资源规格。完整 GA100 芯片框图中的最大资源数与这款 A100 的启用资源数不同，应避免混用。</p>
+      <div class="table-wrap"><table><caption>A100 40 GB 的主要架构规格，依据 NVIDIA 官方说明</caption><thead><tr><th>资源</th><th>规格</th><th>与本页计算的关系</th></tr></thead><tbody>
+        <tr><td>SM</td><td>108 个</td><td>调度、执行 Kernel 的线程块；不固定“一层对应一个 SM”</td></tr>
+        <tr><td>FP32 CUDA Cores</td><td>6912 个，64 / SM</td><td>通用算术路径的一部分；算子也会用到特殊函数、访存等指令</td></tr>
+        <tr><td>第三代 Tensor Cores</td><td>432 个，4 / SM</td><td>支持 BF16 等矩阵乘加，是否使用由 Kernel 决定</td></tr>
+        <tr><td>Shared Memory / L1</td><td>每 SM 合计 192 KB</td><td>统一资源的配置与分配受限制，不能把 192 KB 当作全部可用 Shared Memory</td></tr>
+        <tr><td>L2 Cache</td><td>40 MB</td><td>所有 SM 共享的缓存资源；复用部分访问数据</td></tr>
+        <tr><td>HBM2</td><td>40 GB，1,555 GB/s</td><td>保存权重、KV 和运行时数据；带宽为规格值</td></tr>
+        <tr><td>第三代 NVLink</td><td>12 条链路，合计双向 600 GB/s</td><td>单 GPU 的接口带宽总量，不是每对 GPU 的可用单向带宽，也不等于实测 All-Reduce 吞吐</td></tr>
+      </tbody></table></div>
+      <figure>
+        <div class="mem-level"><strong>CPU / vLLM 主机端</strong><span>输入处理、调度、块表与执行元数据；提交 GPU 工作。具体主机与设备职责可随版本优化。</span></div>
+        <div class="mem-link">提交执行，必要时重放 CUDA Graph</div>
+        <div class="mem-level"><strong>GPU：SM × 108</strong><span>线程块执行投影、Attention、Norm、激活等 Kernel；Tensor Cores 与通用执行单元按指令参与。</span></div>
+        <div class="mem-level"><strong>SM 内：Registers、Shared Memory / L1</strong><span>寄存器保存线程私有值和计算片段；共享内存协作复用数据；L1 缓存部分访问。</span></div>
+        <div class="mem-link">按 Kernel 的访问方式与缓存策略读写</div>
+        <div class="mem-level"><strong>片上共享：L2 Cache · 40 MB</strong><span>命中可减少 HBM 访问；不保证某套权重或 KV 一定驻留。</span></div>
+        <div class="mem-link">HBM 访问</div>
+        <div class="mem-level"><strong>设备显存：HBM2 · 40 GB</strong><span>本卡所有层的权重分片、分页 KV、运行时张量、Kernel 工作空间和相关运行资源。</span></div>
+        <figcaption>这是职责层级示意，不是所有访存必须逐站经过的固定流水线。不同指令、缓存策略及异步搬运路径可能不同。</figcaption>
+      </figure>
+      <h3>8 卡互联与 TP 通信</h3>
+      <p>本例假设通过 NVLink / NVSwitch 连接 8 张 SXM GPU，各卡 HBM 仍是各自的存储，并不会自动变成一个透明的 320 GB 本地显存池。TP 将权重和工作分到各卡，通信负责交换或归并所需结果。</p>
+      <div class="equation">Attention 输出：本地 Oᵣ → TP All-Reduce 求和 → O
+FFN 输出：      本地 Dᵣ → TP All-Reduce 求和 → D
+LM Head：       词表局部分数 → 交换/收集采样所需信息</div>
+      <p>“8 张 A100”本身不足以判断机器是否有 NVSwitch；PCIe 卡、SXM 卡和服务器底板拓扑需要分别核实。性能分析还应查看实际通信路径与测量结果。</p>
+    </section>
+
+    <section class="chapter glossary" id="concepts" aria-labelledby="concepts-title">
+      <h2 id="concepts-title">需要时再查的概念与公式</h2>
+      <details><summary>Attention 头与 GQA</summary><p>不同 Q 头用不同的投影参数形成查询表示。本例 40 个 Q 头分成 8 组，每组 5 个 Q 头共享一对 K/V 头。相较于相同头维的 40 KV 头，8 KV 头能减少 K/V 的投影、存储与读取负担；这不是把 5 个 Q 头直接取平均。</p></details>
+      <details><summary>QKV 权重与 Token 数有何关系？</summary><p>权重在所有 Token 位置复用，不是每个 Token 都有一套独立 Wq。对于输入 X [S,5120]，完整 Wq 为 [5120,5120]，Wk / Wv 各为 [5120,1024]；S 从 1024 变成 1，权重形状不变。</p></details>
+      <details><summary>为什么不能把扁平 Q、K 直接相乘？</summary><p>扁平 Q [S,5120] 与 Kᵀ [1024,S] 的内维不同。应先把 Q 拆成 40 个 128 维头、K 拆成 8 个 128 维头，再按 GQA 的分组关系计算每个 Q 头的 QᵢKᵍᵀ，得到 [S,S] 的逻辑分数矩阵。</p></details>
+      <details><summary>RMSNorm 与残差</summary><div class="equation">RMSNorm(x) = x / √(mean(x²) + ε) ⊙ γ
+R = X + Attention(RMSNorm(X))
+Xnext = R + FFN(RMSNorm(R))</div><p>本例为 Pre-Norm。RMSNorm 按每个 Token 的隐藏维度控制数值尺度，带有可学习的缩放参数 γ；它不等于 Softmax，也不要求输出分量和为 1。残差保留子层输入并与子层输出相加。</p></details>
+      <details><summary>Softmax 与缩放系数</summary><div class="equation">pⱼ = exp(sⱼ − m) / Σₖ exp(sₖ − m)，m = max(s)
+Attention 的缩放系数：1 / √dhead = 1 / √128</div><p>减最大值是稳定计算的等价变换。注意力 Softmax 按可见 Key 位置归一化；LM Head 后的采样概率则在候选词表位置上归一化，两者作用对象不同。</p></details>
+      <details><summary>FFN 中间维度、词表与 Token</summary><p>FFN 中间维度决定 Token 内部特征变换的宽度，本例为 27648；词表大小是可预测 Token ID 的数量，本例为 152064。二者都不是上下文长度。Token 也不等于一个字或一个词，实际切分由 Tokenizer 决定。</p></details>
+    </section>
+
+    <section class="chapter references" id="references" aria-labelledby="references-title">
+      <h2 id="references-title">官方资料与版本边界</h2>
+      <p>本页是分层教学说明：张量推导使用上文假设；硬件规格对应 A100 40 GB；引擎机制以 vLLM V1 为背景。若需逐函数核验，应先固定实际安装的 vLLM 版本、模型与后端。</p>
+      <ol>
+        <li><a href="https://developer.nvidia.com/blog/nvidia-ampere-architecture-in-depth/" target="_blank" rel="noopener noreferrer">NVIDIA：Ampere Architecture In-Depth</a><span>A100 的启用 SM、Tensor Cores、片上存储、HBM 与 NVLink 规格。</span></li>
+        <li><a href="https://images.nvidia.com/aem-dam/en-zz/Solutions/data-center/nvidia-ampere-architecture-whitepaper.pdf" target="_blank" rel="noopener noreferrer">NVIDIA：A100 架构白皮书</a><span>GPU 架构与 DGX / NVSwitch 系统背景；完整芯片与产品启用资源需区分。</span></li>
+        <li id="ref-scheduling"><a href="https://docs.vllm.ai/en/v0.10.2/configuration/optimization.html" target="_blank" rel="noopener noreferrer">vLLM v0.10.2：Optimization and Tuning</a><span>本页调度行为的版本化参照：V1、Chunked Prefill、Token 预算与抢占重算。该版本不是对当前最新默认值的声明。</span></li>
+        <li><a href="https://docs.vllm.ai/en/latest/features/automatic_prefix_caching" target="_blank" rel="noopener noreferrer">vLLM：Automatic Prefix Caching</a><span>复用匹配前缀的 KV，减少重复 Prefill；latest 页面内容可能更新。</span></li>
+        <li><a href="https://docs.vllm.ai/en/latest/api/vllm/model_executor/layers/linear" target="_blank" rel="noopener noreferrer">vLLM：并行线性层</a><span>QKV 按头切分、RowParallelLinear 的输入分片与输出归并；物理布局依版本而定。</span></li>
+        <li><a href="https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/llama.py" target="_blank" rel="noopener noreferrer">vLLM：Llama 模型实现</a><span>用于对照 QKV → RoPE → Attention → 输出投影的结构。main 会变化，本页不声称与某一提交逐行一致。</span></li>
+      </ol>
+      <p class="chapter-footer">修订日期：2026-11-22。面向 PC 阅读；公式与表格均为原生文本，可搜索、选择和复制。</p>
+    </section>
+  </main>
+  <aside class="quick" aria-label="本页示例硬件速查">
+    <h2>本页硬件速查</h2>
+    <p>A100 40 GB SXM4<br>8 卡协作计算每一层</p>
+    <dl><div><dt>张量并行</dt><dd>TP = 8</dd></div><div><dt>每卡 Q / KV 头</dt><dd>5 / 1</dd></div><div><dt>每卡 FFN 通道</dt><dd>3456</dd></div><div><dt>每 GPU SM</dt><dd>108</dd></div><div><dt>每 GPU L2</dt><dd>40 MB</dd></div><div><dt>HBM2 带宽</dt><dd>1,555 GB/s</dd></div></dl>
+    <h3>单请求的输入</h3><p>Prefill：[1024,5120]<br>Decode：[1,5120]</p>
+    <h3>每卡 KV 数据量</h3><p>1024 Token、32 层、BF16<br><strong>16 MiB</strong> 有效 K/V<br>每新增一个已计算 Token：16 KiB</p>
+    <a href="#chapter-2">查权重分片</a><a href="#chapter-4">查单层形状</a><a href="#hardware">查硬件与互联</a>
+    <p class="scope">本页形状是教学逻辑视图。KV 数据量不等于整个引擎预留显存。</p>
+  </aside>
+</div>
+<footer class="page-footer">vLLM 推理流程与 A100 硬件映射</footer>
+<script>
+  (() => {
+    document.querySelector('#back-top').addEventListener('click', event => {
+      event.preventDefault();
+      window.scrollTo({ top:0, behavior:matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+      document.querySelector('h1').setAttribute('tabindex', '-1');
+      document.querySelector('h1').focus({ preventScroll:true });
+    });
+    const links = [...document.querySelectorAll('.toc a')].filter(link => link.hash && link.hash !== '#top');
+    const sections = links.map(link => document.querySelector(link.hash)).filter(Boolean);
+    let scheduled = false;
+    function updateCurrent() {
+      scheduled = false;
+      const threshold = Math.min(180, innerHeight * .25);
+      let current = sections[0];
+      for (const section of sections) {
+        if (section.getBoundingClientRect().top <= threshold) current = section;
+      }
+      if (innerHeight + scrollY >= document.documentElement.scrollHeight - 8) current = sections[sections.length - 1];
+      for (const link of links) {
+        if (link.hash === '#' + current.id) link.setAttribute('aria-current', 'location');
+        else link.removeAttribute('aria-current');
+      }
+    }
+    function requestUpdate() { if (!scheduled) { scheduled = true; requestAnimationFrame(updateCurrent); } }
+    addEventListener('scroll', requestUpdate, { passive:true });
+    addEventListener('resize', requestUpdate);
+    updateCurrent();
+  })();
+</script>
+</body>
+</html>

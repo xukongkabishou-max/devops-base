@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="在一张长图中理解 Doris 的请求、分片副本、宿主机、容器和内存。">
+  <meta name="description" content="以一张订单表为例，先看 Doris 如何把分片和副本存到三台宿主机，再跟踪一次导入和一次查询。">
   <title>Apache Doris · 从请求到物理节点</title>
   <style>
 :root {
@@ -151,28 +151,37 @@ h2 { font-size: 1.18rem; line-height: 1.4; letter-spacing: -.02em; }
 }
 
 
-.overview {
-  display: grid;
-  grid-template-columns: minmax(0, .8fr) minmax(0, .8fr) minmax(0, 1fr) minmax(0, 2.2fr);
-  gap: 18px;
-  width: min(100% - 32px, 870px);
-  margin: 13px auto 0;
-  padding: 0;
-  list-style: none;
-}
-.overview li { position: relative; display: grid; align-content: start; min-width: 0; padding: 4px 8px; border-block-start: 2px solid #597588; background: #1a2c38; font-size: .81rem; }
-.overview li:not(:last-child)::after { content: "→"; position: absolute; left: 100%; top: 11px; width: 18px; color: var(--muted); text-align: center; }
-.overview li:nth-child(2) { border-color: var(--blue); }
-.overview li:nth-child(3) { border-color: var(--amber); }
-.overview li:last-child { border-color: var(--green); }
-.overview span { color: var(--muted); font-size: .72rem; }
-.overview-hosts div { display: flex; flex-wrap: wrap; gap: 1px 7px; }
+.distribution { margin: 16px; padding: 16px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); }
+.distribution > header p, .layout-flow span, .placement-note, .storage-detail p { color: var(--muted); font-size: .85rem; }
+.distribution > header p { margin-top: 5px; }
+.layout-flow { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 18px; margin: 14px 0; padding: 0; list-style: none; }
+.layout-flow li { position: relative; display: grid; align-content: start; gap: 3px; min-width: 0; padding: 8px 10px; border-top: 2px solid var(--blue); background: var(--blue-bg); }
+.layout-flow li:last-child { border-color: var(--green); background: var(--green-bg); }
+.layout-flow li:not(:last-child)::after { content: "→"; position: absolute; left: 100%; width: 18px; color: var(--muted); text-align: center; }
+.placement { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: .83rem; }
+.placement caption { padding-bottom: 5px; text-align: left; font-size: .98rem; font-weight: 700; }
+.placement th, .placement td { padding: 5px 8px; border: 1px solid var(--soft-line); text-align: left; vertical-align: top; }
+.placement thead th { background: var(--blue-bg); }
+.placement .fe-location { display: block; margin-top: 2px; color: var(--blue); font-size: .76rem; font-weight: 400; }
+.placement tbody tr:nth-child(even) { background: var(--bg); }
+.placement tbody .tracked-tablet { background: var(--green-bg); }
+.tracked-tablet a { color: var(--green); font-weight: 700; }
+.placement-note { margin-top: 7px; }
+.storage-detail { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
+.storage-detail > div { padding: 8px 10px; border: 1px solid var(--soft-line); border-radius: 5px; }
+.storage-detail h3 { margin-bottom: 3px; font-size: .92rem; }
+.storage-detail p + p { margin-top: 4px; }
+.example-links { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 12px; font-size: .84rem; }
 .term { white-space: nowrap; }
+@media (max-width: 680px) {
+  .layout-flow { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .layout-flow li:not(:last-child)::after { content: "↓"; left: 10px; top: 100%; line-height: 14px; }
+  .storage-detail { grid-template-columns: minmax(0, 1fr); }
+}
 @media (max-width: 540px) {
-  .overview { gap: 10px; width: calc(100% - 16px); }
-  .overview li { padding: 3px; font-size: .72rem; }
-  .overview li:not(:last-child)::after { width: 10px; }
-  .overview span { font-size: .66rem; }
+  .distribution { margin: 8px; padding: 8px; }
+  .placement th, .placement td { padding: 4px; }
+  .placement .fe-location { font-size: .69rem; }
 }
 @media print {
   :root {
@@ -185,11 +194,9 @@ h2 { font-size: 1.18rem; line-height: 1.4; letter-spacing: -.02em; }
     --amber: #795019;
     --amber-bg: #fcf4e8;
   }
-  .fe-group, .be-group, .overview li, .peers li { background: #f3f6f8; }
+  .fe-group, .be-group, .peers li, .placement tbody tr:nth-child(even) { background: #f3f6f8; }
+  .distribution { background: white; }
 }
-
-
-
 
 .traffic-role { display: grid; gap: 1px; margin: 5px 0 6px; padding: 4px 6px; border-inline-start: 2px solid #688492; background: #1d303b; font-size: .74rem; }
 .traffic-role span, .peer-role { color: var(--muted); }
@@ -197,7 +204,6 @@ h2 { font-size: 1.18rem; line-height: 1.4; letter-spacing: -.02em; }
 @media print { .traffic-role { background: #f3f6f8; } }
 
 
-.overview-hosts a { color: var(--green); font-size: .72rem; }
 .pod:has(:target) { outline: 2px solid currentColor; outline-offset: 3px; }
 .pod-name h4 { scroll-margin-top: 20px; }
 
@@ -311,8 +317,6 @@ h2 { font-size: 1.18rem; line-height: 1.4; letter-spacing: -.02em; }
   :root { --paper: #f0f4f6; --cluster-outline: #503992; --host-outline: #875710; --fe-outline: #255d85; --be-outline: #256148; --disk-outline: #745936; }
 }
 
-.lane-order { margin: 16px 16px 0; color: var(--muted); font-size: .81rem; text-align: center; }
-.lanes { margin-top: 8px; }
 .replica-branches { position: relative; margin-top: 23px; }
 .replica-branches::before { content: ""; position: absolute; bottom: calc(100% + 6px); left: 17%; right: 17%; border-top: 1px solid var(--green); }
 .replica-branches > div { position: relative; }
@@ -323,8 +327,8 @@ h2 { font-size: 1.18rem; line-height: 1.4; letter-spacing: -.02em; }
   .read-lane { grid-row: 2; }
 }
 @media (min-width: 681px) {
-  .read-lane { grid-column: 1; grid-row: 1 / span 7; }
-  .write-lane { grid-column: 2; grid-row: 1 / span 7; }
+  .write-lane { grid-column: 1; grid-row: 1 / span 7; }
+  .read-lane { grid-column: 2; grid-row: 1 / span 7; }
 }
   </style>
 </head>
@@ -333,24 +337,67 @@ h2 { font-size: 1.18rem; line-height: 1.4; letter-spacing: -.02em; }
     <header class="page-head">
       <p class="eyebrow">APACHE DORIS / 存算一体</p>
       <h1>从请求到物理节点</h1>
-      <p>跟着 <code>orders</code> 的一批写入和一次查询，看 FE 怎么规划、BE 怎么分配内存，以及数据最后存在哪台机器上。</p>
-      <div class="scope"><span>三节点部署示例 · 资源规格沿用天启</span><span>9 FE <i></i> 9 BE <i></i> 3 份示例副本</span></div>
+      <p>先看一张 12 亿行的订单表怎样分布在三台机器上，再跟踪一批导入和一次查询。</p>
+      <div class="scope"><span>三节点部署示例 · 资源规格沿用天启</span><span>9 FE <i></i> 9 BE <i></i> 每 Tablet 3 份副本</span></div>
     </header>
 
     <figure class="blueprint" aria-labelledby="diagram-title">
-      <figcaption id="diagram-title" class="map-caption"><strong>请求、数据与内存总图</strong><div><span class="legend read-term">查询</span><span class="legend write-term">导入</span><span class="legend control-term">元数据与调度</span></div></figcaption>
+      <figcaption id="diagram-title" class="map-caption"><strong>订单表分布与请求总图</strong><div><span class="legend read-term">查询</span><span class="legend write-term">导入</span><span class="legend control-term">元数据与调度</span></div></figcaption>
 
-      <ol class="overview" aria-label="全链路总览">
-        <li><b>客户端</b><span>SQL · 导入</span></li>
-        <li><b>FE</b><span><a href="#fe-1">fe-1</a> 规划查询 · <a href="#fe-0">fe-0</a> 协调事务</span></li>
-        <li><b>Tablet T-03</b><span>分区 · 分桶</span></li>
-        <li class="overview-hosts"><b>BE 副本 → 本地盘</b><div><a href="#be-0">A · be-0</a><a href="#be-3">B · be-3</a><a href="#be-6">C · be-6</a></div></li>
-      </ol>
+      <section class="distribution" aria-labelledby="distribution-title">
+        <header>
+          <h2 id="distribution-title">初始分布 · 12 亿条订单怎样存到三台机器</h2>
+          <p>假设 <code>internal.sales.orders</code> 已有 2025 年 12 月至 2026 年 11 月的订单，压缩后单份约 360 GiB。沿用图中的三台宿主机，每台运行 3 个 FE 和 3 个 BE。示例将每个 Tablet 的三份副本各放一台宿主机，表数据合计约 1,080 GiB。</p>
+        </header>
+        <ol class="layout-flow" aria-label="从逻辑表到物理副本">
+          <li><b>Table · <code>orders</code></b><span>一张订单表。这里只展示基础索引的数据。</span></li>
+          <li><b>Partition · 12 个月</b><span>按 <code>create_time</code> 划分。11 月的订单进入 <code>p202611</code>。</span></li>
+          <li><b>Bucket · 每月 8 个</b><span>按 <code>HASH(order_id)</code> 路由。每个桶对应一个 Tablet，全表共 12 × 8 = 96 个 Tablet。</span></li>
+          <li><b>Tablet Replica · 288 份</b><span>建表或建分区时，FE 为每个 Tablet 选出承载副本的 BE。按这里的放置方式，每台宿主机各存 96 份。</span></li>
+        </ol>
+        <table class="placement">
+          <caption>展开 11 月分区 <code>p202611</code> · 8 个 Tablet，24 份副本</caption>
+          <thead>
+            <tr>
+              <th scope="col">桶 → Tablet</th>
+              <th scope="col"><a href="#host-A">节点 A</a><span class="fe-location"><a href="#fe-0">fe-0</a> Master<br>fe-3 / fe-4 Observer</span></th>
+              <th scope="col"><a href="#host-B">节点 B</a><span class="fe-location"><a href="#fe-1">fe-1</a> Follower<br>fe-5 / fe-6 Observer</span></th>
+              <th scope="col"><a href="#host-C">节点 C</a><span class="fe-location"><a href="#fe-2">fe-2</a> Follower<br>fe-7 / fe-8 Observer</span></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">01 → T-01</th><td><code>be-1</code></td><td><code>be-4</code></td><td><code>be-7</code></td></tr>
+            <tr><th scope="row">02 → T-02</th><td><code>be-2</code></td><td><code>be-5</code></td><td><code>be-8</code></td></tr>
+            <tr class="tracked-tablet"><th scope="row">03 → T-03</th><td><a href="#disk-a"><code>be-0</code> · 副本 A</a></td><td><a href="#disk-b"><code>be-3</code> · 副本 B</a></td><td><a href="#disk-c"><code>be-6</code> · 副本 C</a></td></tr>
+            <tr><th scope="row">04 → T-04</th><td><code>be-1</code></td><td><code>be-5</code></td><td><code>be-6</code></td></tr>
+            <tr><th scope="row">05 → T-05</th><td><code>be-2</code></td><td><code>be-3</code></td><td><code>be-7</code></td></tr>
+            <tr><th scope="row">06 → T-06</th><td><code>be-0</code></td><td><code>be-4</code></td><td><code>be-8</code></td></tr>
+            <tr><th scope="row">07 → T-07</th><td><code>be-1</code></td><td><code>be-3</code></td><td><code>be-8</code></td></tr>
+            <tr><th scope="row">08 → T-08</th><td><code>be-2</code></td><td><code>be-4</code></td><td><code>be-7</code></td></tr>
+          </tbody>
+        </table>
+        <p class="placement-note">每个格子标出该宿主机上保存副本的 BE。例如 03 桶的 <code>T-03</code> 分别存在 <code>be-0</code>、<code>be-3</code>、<code>be-6</code>。其他月份各有自己的 8 个 Tablet。</p>
+        <div class="storage-detail">
+          <div>
+            <h3>FE 目录 · Table、Partition、Tablet 位置与 Version</h3>
+            <p>Master 写入元数据日志，其余 FE 复制并回放。同步后，9 个 FE 都能从本地目录查到这张表的结构、分区范围、分桶规则和副本位置。</p>
+            <p><code>p202611</code> 初始可见版本是 <code>v41</code>。Version 表示分区对查询可见的快照进度。</p>
+          </div>
+          <div>
+            <h3>BE 本地盘 · Tablet 副本 → Rowset → Segment</h3>
+            <p>初始时，<code>T-03</code> 的三份副本各有覆盖 <code>v41</code> 的本地数据。假设每份当前都有 Rowset <code>[0,40]</code> 和 <code>[41,41]</code>。前者来自历史合并，后者各含两个本地 Segment（0 和 1）。</p>
+            <p>Rowset 记录一批导入或合并后的版本范围。一个 Rowset 可以包含多个 Segment，列数据以编码、压缩的页存放在 Segment 中。各 BE 可独立合并，同一快照的文件布局可以不同。</p>
+          </div>
+        </div>
+        <nav class="example-links" aria-label="基于初始分布的两个例子">
+          <a class="write-term" href="#write-title">例 1 · 导入 200 万条订单，发布 v42</a>
+          <a class="read-term" href="#read-title">例 2 · 查询 11 月各城市的订单金额</a>
+        </nav>
+      </section>
 
-      <p class="lane-order">本例先导入订单并发布 v42，再发起查询。</p>
       <div class="lanes">
         <section class="lane write-lane" aria-labelledby="write-title">
-          <header class="lane-head"><h2 id="write-title">写入链路</h2><p>导入同一批订单，让 <code>T-03</code> 的 v42 可见</p></header>
+          <header class="lane-head"><h2 id="write-title">例 1 · 写入链路</h2><p>导入 200 万条 11 月订单，跟踪第 03 桶的 <code>T-03</code></p></header>
           <article class="step">
             <h3>客户端 → FE Service → 协调 BE <a href="#be-3">be-3</a></h3>
             <pre><code>PUT /api/sales/orders/_stream_load</code></pre>
@@ -363,12 +410,12 @@ h2 { font-size: 1.18rem; line-height: 1.4; letter-spacing: -.02em; }
             <a href="#catalog">查看 fe-0 怎样同步元数据</a>
           </article>
           <article class="step">
-            <h3><a href="#be-3">be-3</a> 算出这条订单应该写到哪里</h3>
-            <p><code>create_time = 2026-11-10</code> · <code>order_id = 10001</code></p>
+            <h3><a href="#be-3">be-3</a> 把这一批订单按桶路由</h3>
+            <p>假设这 200 万行分布到了 11 月的 8 个桶。取其中一条追踪，<code>create_time = 2026-11-10</code>，假设该行的 <code>order_id</code> 哈希后路由到 03 桶。</p>
             <dl class="route-tree">
               <div><dt>Table · <code>internal.sales.orders</code></dt><dd>确定行写入哪张表，按这张表的列定义解析。</dd></div>
               <div><dt>Partition · <code>p202611</code></dt><dd>日期落在 11 月，写入该月的分区。查询同一个月也能直接跳过其他月份。</dd></div>
-              <div><dt>Bucket · <code>HASH(order_id)</code></dt><dd>按订单号计算分桶，在 11 月的 8 个桶里挑一个。此例假定落入第 3 桶，借分桶把同月数据摊给多个 Tablet。</dd></div>
+              <div><dt>Bucket · <code>HASH(order_id)</code></dt><dd>按订单号计算分桶，将该行路由到 11 月的 03 桶。</dd></div>
               <div><dt>Tablet · <code>T-03</code></dt><dd>在基础索引中找到第 3 桶对应的分片，再查它的副本位置，得到真正接收行的 BE。</dd></div>
             </dl>
             <p class="mem-note"><b>范围</b> 8 桶和 8 个 Tablet 是这个分区、这个索引的数量。每 Tablet 三副本，共 24 份，图中继续追踪 <code>T-03</code> 的 3 份。</p>
@@ -380,12 +427,12 @@ h2 { font-size: 1.18rem; line-height: 1.4; letter-spacing: -.02em; }
               <div><a href="#be-3">B · be-3</a><span>Replica B · MemTable</span><a href="#disk-b">↓ B 本地卷</a></div>
               <div><a href="#be-6">C · be-6</a><span>Replica C · MemTable</span><a href="#disk-c">↓ C 本地卷</a></div>
             </div>
-            <p>各副本先在内存里积累 MemTable，再把数据写成 Segment 文件，归入这批导入的 Rowset。</p>
+            <p>每份副本先在内存里积累 MemTable，再刷成 Segment 文件，归入这批导入的本地 Rowset。假设图中每份新 Rowset 各有两个 Segment。</p>
             <p class="mem-note"><b>BE 原生堆</b> 写入时 Load 内存上升。示例中 <code>be-0</code> 的 Load 跟踪值为 0.2 → 2.2 GiB，刷盘后为 0.3 GiB。分配器可以保留已释放的空间供复用，所以 RSS 可能晚些回落。</p>
           </article>
           <article class="step">
             <h3>BE 回报写入 → <a href="#fe-0">fe-0</a> 提交并协调发布</h3>
-            <p>默认三副本配置下，每个目标 Tablet 至少两份写入成功才满足多数派条件。事务提交后进入版本发布阶段，<code>v42</code> 可见时，新查询才能读到这一批数据。</p>
+            <p>默认三副本配置下，每个目标 Tablet 至少两份写入成功才满足多数派条件。事务提交后，FE 协调 BE 发布新版本。示例中三份副本均成功，<code>p202611</code> 的可见版本推进到 <code>v42</code>，新查询可以读到新增的订单。各副本的本批 Rowset 对应 <code>[42,42]</code>。</p>
           </article>
           <article class="step">
             <h3><a href="#be-3">be-3</a> → 客户端 · 返回导入结果</h3>
@@ -394,7 +441,7 @@ h2 { font-size: 1.18rem; line-height: 1.4; letter-spacing: -.02em; }
         </section>
 
         <section class="lane read-lane" aria-labelledby="read-title">
-          <header class="lane-head"><h2 id="read-title">查询链路</h2><p>v42 可见后，查询 11 月各城市的订单金额</p></header>
+          <header class="lane-head"><h2 id="read-title">例 2 · 查询链路</h2><p><code>p202611</code> 的 v42 可见后，查询 11 月各城市的订单金额</p></header>
           <article class="step">
             <h3>客户端 → FE Service → <a href="#fe-1">fe-1</a></h3>
             <pre><code>SELECT city, SUM(price) FROM orders
@@ -405,7 +452,7 @@ GROUP BY city</code></pre>
           </article>
           <article class="step">
             <h3><a href="#fe-1">fe-1</a> 读本地 Catalog，确定读哪些分片</h3>
-            <p>日期范围只和 <code>p202611</code> 重叠，因此跳过其他月份。SQL 没有限定 <code>order_id</code>，所以仍需扫描 11 月的 8 个桶。</p>
+            <p>日期范围只和 <code>p202611</code> 重叠，因此剪掉其他 11 个分区。SQL 没有限定 <code>order_id</code>，所以保留 11 月的 8 个 Tablet。</p>
             <p>FE 根据副本位置、可见版本和节点状态，为每个 Tablet 挑选可读副本。图中 <code>T-03</code> 选中 A 主机的 <a href="#be-0">be-0</a>，该 Tablet 的数据只计一次。</p>
             <p class="mem-note"><b>FE Java 堆</b> 保留 SQL 执行计划、扫描范围和协调状态。</p>
             <a href="#catalog">查看 fe-1 怎样拿到 Catalog</a>
@@ -418,8 +465,8 @@ GROUP BY city</code></pre>
           </article>
           <article class="step">
             <h3><a href="#be-0">be-0</a> 从本地盘读取列页</h3>
-            <div class="mini-path"><a href="#disk-a">A 主机本地卷</a><span>Replica A · Rowset v41 / v42</span><span>Segment → 所需列页</span><span>解压到 BE 内存</span></div>
-            <p>BE 按查询可见版本打开相应 Rowset，再从 Segment 读取日期、城市和金额等所需列。解压后的列页组成内存里的向量批次，供扫描算子处理。</p>
+            <div class="mini-path"><a href="#disk-a">A 主机本地卷</a><span>副本 A · Rowset [0,40] + [41,41] + [42,42]</span><span>Segment → 所需列页</span><span>解压到 BE 内存</span></div>
+            <p>BE 读取能覆盖 v42 快照的 Rowset，扫描历史订单和这次新增的订单，再从 Segment 读取日期、城市和金额等所需列。解压后的列页组成内存里的向量批次，供扫描算子处理。</p>
             <p class="mem-note"><b>BE 原生堆</b> 扫描缓冲、向量批次和局部聚合状态占用 Query 内存。</p>
           </article>
           <article class="step">
@@ -448,7 +495,7 @@ GROUP BY city</code></pre>
 
 
       <section class="cluster" aria-labelledby="cluster-title">
-        <header class="cluster-head"><div><h2 id="cluster-title">Kubernetes 集群 · 三台宿主机</h2><p>本地数据量按全部示例表的副本统计。<code>T-03</code> 在三台机器各有一份，当放置规则允许时，其他 Tablet 的副本可以集中在同一台机器的不同 BE 上。FE 可跨宿主机下发任务。图中只追踪 <code>T-03</code>，月度查询的其他 Tablet 仍会分布到其他 BE。</p></div><span>Operator 管理 FE / BE 工作负载</span></header>
+        <header class="cluster-head"><div><h2 id="cluster-title">Kubernetes 集群 · 三台宿主机</h2><p>这里展开导入发布 v42 后的节点明细。磁盘数据量包含所有示例表；每台宿主机的 <code>orders</code> 数据只是其中一部分。图中展开 <code>T-03</code> 的本地文件和参与两个例子的进程。</p></div><span>Operator 管理 FE / BE 工作负载</span></header>
         <div class="frame-legend" aria-label="边框颜色图例"><span class="k8s-frame">Kubernetes 集群</span><span class="host-frame">物理宿主机</span><span class="fe-frame">FE Pod</span><span class="be-frame">BE Pod</span><span class="disk-frame">本地卷</span></div>
         <div class="hosts">
   <article class="host" aria-labelledby="host-A">
@@ -499,8 +546,8 @@ GROUP BY city</code></pre>
         <div class="group-label"><b>本地磁盘 · PVC / Local PV</b><span>持久化</span></div>
         <div class="disk-meta"><b>FE 卷</b><span><code>doris-meta/image</code> 检查点 · <code>doris-meta/bdb</code> 编辑日志</span></div>
         <div class="disk-be"><b>BE 卷 · <code>storage/data</code></b><span><code>be-0</code> 保存 <code>T-03</code> 的 Replica A</span>
-          <div class="rowsets"><span>Rowset v41</span><span>Rowset v42</span></div>
-          <div class="segment"><b>展开 v42</b><span>Segment 0 / 1 → 编码、压缩的列页</span><code>order_id · city · price</code></div>
+          <div class="rowsets"><span>Rowset [0,40]</span><span>Rowset [41,41]</span><span>Rowset [42,42]</span></div>
+          <div class="segment"><b>展开 Rowset [42,42]</b><span>Segment 0 / 1 → 编码、压缩的列页</span><code>order_id · city · price</code></div>
         </div>
       </section>
     </div>
@@ -553,8 +600,8 @@ GROUP BY city</code></pre>
         <div class="group-label"><b>本地磁盘 · PVC / Local PV</b><span>持久化</span></div>
         <div class="disk-meta"><b>FE 卷</b><span><code>doris-meta/image</code> 检查点 · <code>doris-meta/bdb</code> 编辑日志</span></div>
         <div class="disk-be"><b>BE 卷 · <code>storage/data</code></b><span><code>be-3</code> 保存 <code>T-03</code> 的 Replica B</span>
-          <div class="rowsets"><span>Rowset v41</span><span>Rowset v42</span></div>
-          <div class="segment"><b>展开 v42</b><span>Segment 0 / 1 → 编码、压缩的列页</span><code>order_id · city · price</code></div>
+          <div class="rowsets"><span>Rowset [0,40]</span><span>Rowset [41,41]</span><span>Rowset [42,42]</span></div>
+          <div class="segment"><b>展开 Rowset [42,42]</b><span>Segment 0 / 1 → 编码、压缩的列页</span><code>order_id · city · price</code></div>
         </div>
       </section>
     </div>
@@ -607,8 +654,8 @@ GROUP BY city</code></pre>
         <div class="group-label"><b>本地磁盘 · PVC / Local PV</b><span>持久化</span></div>
         <div class="disk-meta"><b>FE 卷</b><span><code>doris-meta/image</code> 检查点 · <code>doris-meta/bdb</code> 编辑日志</span></div>
         <div class="disk-be"><b>BE 卷 · <code>storage/data</code></b><span><code>be-6</code> 保存 <code>T-03</code> 的 Replica C</span>
-          <div class="rowsets"><span>Rowset v41</span><span>Rowset v42</span></div>
-          <div class="segment"><b>展开 v42</b><span>Segment 0 / 1 → 编码、压缩的列页</span><code>order_id · city · price</code></div>
+          <div class="rowsets"><span>Rowset [0,40]</span><span>Rowset [41,41]</span><span>Rowset [42,42]</span></div>
+          <div class="segment"><b>展开 Rowset [42,42]</b><span>Segment 0 / 1 → 编码、压缩的列页</span><code>order_id · city · price</code></div>
         </div>
       </section>
     </div>
@@ -628,6 +675,7 @@ GROUP BY city</code></pre>
       <a href="https://doris.apache.org/docs/4.x/key-features/load-transaction/">导入事务</a>
       <a href="https://doris.apache.org/docs/4.x/features-architecture/system-architecture/">Doris 系统架构</a>
       <a href="https://doris.apache.org/docs/4.x/table-design/data-partitioning/basic-concepts/">分区与分桶</a>
+      <a href="https://doris.apache.org/docs/4.x/key-features/data-compaction/">Rowset 与 Compaction</a>
       <a href="https://doris.apache.org/docs/4.x/key-features/data-compaction/">Compaction</a>
       <a href="https://doris.apache.org/docs/4.x/admin-manual/trouble-shooting/memory-management/overview/">BE 内存管理</a>
       <a href="https://doris.apache.org/docs/4.x/admin-manual/trouble-shooting/memory-management/memory-analysis/heap-profile-memory-analysis/">Heap Profile</a>
